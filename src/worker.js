@@ -2,6 +2,7 @@
 import { checkAccess } from './access.js';
 import { FeedError, cleanHtml, discover, download, normalizeUrl, parseFeed, plain } from './feeds.js';
 import { MAX_OPML_FEEDS, buildOpml, parseOpml } from './opml.js';
+import { MAX_RULES, RuleError, checkRule, evaluate, matches, prepRule } from './rules.js';
 
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 
@@ -49,6 +50,8 @@ const SCHEMA = [
   'CREATE INDEX IF NOT EXISTS articles_feed ON articles (feed_id, published)',
   'CREATE INDEX IF NOT EXISTS articles_unread ON articles (feed_id) WHERE read = 0',
   'CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)',
+  `CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY, scope TEXT NOT NULL, scope_id INTEGER, field TEXT NOT NULL, cond TEXT NOT NULL, words TEXT NOT NULL,
+    whole_word INTEGER NOT NULL DEFAULT 0, action TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL)`,
 ];
 // Columns added after version 1: older databases get them with ALTER TABLE (data is kept).
 async function migrate(DB) {
@@ -58,6 +61,11 @@ async function migrate(DB) {
     await DB.prepare('ALTER TABLE feeds ADD COLUMN last_ok INTEGER').run();
     await DB.prepare('UPDATE feeds SET last_ok = last_fetched WHERE error IS NULL AND last_fetched > 0').run();
   }
+  const have = new Set((await DB.prepare("SELECT name FROM pragma_table_info('articles')").all()).results.map((r) => r.name));
+  for (const [col, type] of [['categories', 'TEXT'], ['hidden_by', 'INTEGER']]) {
+    if (!have.has(col)) await DB.prepare(`ALTER TABLE articles ADD COLUMN ${col} ${type}`).run().catch((e) => { if (!/duplicate column/i.test(String(e && e.message))) throw e; });
+  }
+  await DB.prepare('CREATE INDEX IF NOT EXISTS articles_hidden ON articles (hidden_by) WHERE hidden_by IS NOT NULL').run();
 }
 let schemaReady;
 const db = (env) => (schemaReady ||= env.DB.batch(SCHEMA.map((q) => env.DB.prepare(q))).then(() => migrate(env.DB)).catch((e) => { schemaReady = null; throw e; })).then(() => env.DB);
@@ -122,16 +130,21 @@ async function storeItems(D, feed, parsed, now) {
     have.add(guid); if (link) links.add(link); fresh.push({ ...i, guid });
   }
   if (!fresh.length) return 0;
-  const ins = D.prepare('INSERT OR IGNORE INTO articles (feed_id, guid, title, link, author, published, content, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  const ins = D.prepare('INSERT OR IGNORE INTO articles (feed_id, guid, title, link, author, published, content, text, categories, read, starred, hidden_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const rules = await loadRules(D);
   const stmts = [];
   for (const i of fresh.reverse()) { // oldest first, so a newer article gets the higher id
     const content = await cleanHtml(i.html, i.link || parsed.site || feed.site_url || feed.url);
-    stmts.push(ins.bind(feed.id, i.guid, (i.title || '(no title)').slice(0, 300), i.link ? i.link.slice(0, 1000) : '', (i.author || '').slice(0, 100),
-      Math.min(i.published ?? now, now), content, plain(content)));
+    const a = { title: (i.title || '(no title)').slice(0, 300), author: (i.author || '').slice(0, 100), text: plain(content), categories: (i.categories || []).join('\n').slice(0, 500) };
+    const r = evaluate(rules, a, feed); // the rules are applied when an article is stored
+    stmts.push(ins.bind(feed.id, i.guid, a.title, i.link ? i.link.slice(0, 1000) : '', a.author,
+      Math.min(i.published ?? now, now), content, a.text, a.categories, r.read ? 1 : 0, r.starred ? 1 : 0, r.hidden_by));
   }
   await D.batch(stmts);
   return stmts.length;
 }
+
+const loadRules = async (D) => (await D.prepare('SELECT * FROM rules ORDER BY id').all()).results.map(prepRule);
 
 const feedRow = (r) => ({ id: r.id, url: r.url, title: r.title, site_url: r.site_url, folder_id: r.folder_id, error: r.error, fail_count: r.fail_count, first_failed: r.first_failed, last_ok: r.last_ok, last_fetched: r.last_fetched });
 
@@ -162,7 +175,7 @@ async function feedsApi(req, D, route, env) {
       const [f, fo, u] = await D.batch([
         D.prepare('SELECT id, url, title, site_url, folder_id, error, fail_count, first_failed, last_ok, last_fetched FROM feeds ORDER BY title COLLATE NOCASE'),
         D.prepare('SELECT id, name FROM folders ORDER BY name COLLATE NOCASE'),
-        D.prepare('SELECT feed_id, COUNT(*) AS n FROM articles WHERE read = 0 GROUP BY feed_id'),
+        D.prepare('SELECT feed_id, COUNT(*) AS n FROM articles WHERE read = 0 AND hidden_by IS NULL GROUP BY feed_id'),
       ]);
       const unread = Object.fromEntries(u.results.map((r) => [r.feed_id, r.n]));
       return json({ folders: fo.results, feeds: f.results.map((r) => ({ ...feedRow(r), unread: unread[r.id] || 0 })) });
@@ -186,7 +199,7 @@ async function feedsApi(req, D, route, env) {
         .bind(url, parsed.title || new URL(url).hostname, parsed.site, folder, dl.res.headers.get('etag'), dl.res.headers.get('last-modified'), now, now, now).run();
       const feed = { id: r.meta.last_row_id, url, title: parsed.title || new URL(url).hostname, site_url: parsed.site, folder_id: folder, error: null, fail_count: 0 };
       await storeItems(D, feed, parsed, now);
-      return json({ ...feed, unread: (await D.prepare('SELECT COUNT(*) AS n FROM articles WHERE feed_id = ? AND read = 0').bind(feed.id).first()).n }, 201);
+      return json({ ...feed, unread: (await D.prepare('SELECT COUNT(*) AS n FROM articles WHERE feed_id = ? AND read = 0 AND hidden_by IS NULL').bind(feed.id).first()).n }, 201);
     }
     return new Response('Method not allowed', { status: 405 });
   }
@@ -213,11 +226,16 @@ async function feedsApi(req, D, route, env) {
     return json({ ok: true });
   }
   if (req.method === 'DELETE') {
-    await D.batch([D.prepare('DELETE FROM articles WHERE feed_id = ?').bind(id), D.prepare('DELETE FROM feeds WHERE id = ?').bind(id)]);
+    await D.batch([D.prepare('DELETE FROM articles WHERE feed_id = ?').bind(id), D.prepare('DELETE FROM feeds WHERE id = ?').bind(id), ...dropRules(D, 'feed', id)]);
     return json({ ok: true });
   }
   return new Response('Method not allowed', { status: 405 });
 }
+
+// Removes the rules of a feed or folder that is deleted, and what they hid comes back.
+const dropRules = (D, scope, id) => [
+  D.prepare('UPDATE articles SET hidden_by = NULL WHERE hidden_by IN (SELECT id FROM rules WHERE scope = ? AND scope_id = ?)').bind(scope, id),
+  D.prepare('DELETE FROM rules WHERE scope = ? AND scope_id = ?').bind(scope, id)];
 
 async function foldersApi(req, D, route) {
   if (route === '/api/folders') {
@@ -237,7 +255,7 @@ async function foldersApi(req, D, route) {
     return json({ ok: true });
   }
   if (req.method === 'DELETE') { // the feeds stay, without a folder
-    await D.batch([D.prepare('UPDATE feeds SET folder_id = NULL WHERE folder_id = ?').bind(id), D.prepare('DELETE FROM folders WHERE id = ?').bind(id)]);
+    await D.batch([D.prepare('UPDATE feeds SET folder_id = NULL WHERE folder_id = ?').bind(id), D.prepare('DELETE FROM folders WHERE id = ?').bind(id), ...dropRules(D, 'folder', id)]);
     return json({ ok: true });
   }
   return new Response('Method not allowed', { status: 405 });
@@ -254,13 +272,14 @@ async function articlesApi(req, D, route, url) {
     const q = url.searchParams, where = [], args = [];
     scopeSql(q, where, args, 'a.');
     const filter = q.get('filter');
+    where.push(filter === 'hidden' ? 'a.hidden_by IS NOT NULL' : 'a.hidden_by IS NULL'); // hidden articles only show under "Hidden"
     if (filter === 'unread') where.push('a.read = 0'); else if (filter === 'starred') where.push('a.starred = 1');
     const term = (q.get('q') || '').trim().toLowerCase().slice(0, 100);
     if (term) { where.push('(instr(lower(a.title), ?) > 0 OR instr(lower(a.text), ?) > 0)'); args.push(term, term); }
     const c = (q.get('before') || '').match(/^(\d+)_(\d+)$/);
     if (c) { where.push('(a.published < ? OR (a.published = ? AND a.id < ?))'); args.push(Number(c[1]), Number(c[1]), Number(c[2])); }
     const lim = Math.min(Math.max(Number(q.get('limit')) || 30, 1), 100);
-    const rows = (await D.prepare(`SELECT a.id, a.feed_id, a.title, a.link, a.published, a.read, a.starred, substr(a.text, 1, 200) AS excerpt FROM articles a
+    const rows = (await D.prepare(`SELECT a.id, a.feed_id, a.title, a.link, a.published, a.read, a.starred, a.hidden_by, substr(a.text, 1, 200) AS excerpt FROM articles a
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY a.published DESC, a.id DESC LIMIT ?`).bind(...args, lim + 1).all()).results;
     const more = rows.length > lim;
     if (more) rows.pop();
@@ -269,7 +288,7 @@ async function articlesApi(req, D, route, url) {
   }
   if (route === '/api/articles/read') {
     if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
-    const b = await jsonBody(req), where = ['read = 0'], args = [];
+    const b = await jsonBody(req), where = ['read = 0', 'hidden_by IS NULL'], args = []; // hidden articles are not unread
     if (b.feed_id != null) { where.push('feed_id = ?'); args.push(Number(b.feed_id) || 0); }
     else if (b.folder_id != null) { where.push('feed_id IN (SELECT id FROM feeds WHERE folder_id = ?)'); args.push(Number(b.folder_id) || 0); }
     const r = await D.prepare(`UPDATE articles SET read = 1 WHERE ${where.join(' AND ')}`).bind(...args).run();
@@ -279,7 +298,7 @@ async function articlesApi(req, D, route, url) {
   if (!m) return null;
   const id = Number(m[1]);
   if (req.method === 'GET') {
-    const a = await D.prepare(`SELECT a.id, a.feed_id, f.title AS feed_title, a.title, a.link, a.author, a.published, a.read, a.starred, a.content
+    const a = await D.prepare(`SELECT a.id, a.feed_id, f.title AS feed_title, a.title, a.link, a.author, a.published, a.read, a.starred, a.hidden_by, a.content
       FROM articles a LEFT JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?`).bind(id).first();
     return a ? json(a) : json({ error: 'not found' }, 404);
   }
@@ -293,6 +312,79 @@ async function articlesApi(req, D, route, url) {
   return new Response('Method not allowed', { status: 405 });
 }
 
+// ---- Filter rules
+const APPLY_BATCH = 50; // articles re-checked per call: the work per request stays small
+const ruleRow = (r) => ({ id: r.id, scope: r.scope, scope_id: r.scope_id, field: r.field, cond: r.cond, words: r.words, whole_word: r.whole_word, action: r.action, enabled: r.enabled });
+
+async function checkPlace(D, v) {
+  if (v.scope === 'all') return;
+  const ok = await D.prepare(`SELECT 1 FROM ${v.scope === 'folder' ? 'folders' : 'feeds'} WHERE id = ?`).bind(v.scope_id).first();
+  if (!ok) throw new HttpError(400, 'unknown ' + v.scope);
+}
+const ruleBody = (b, base) => { try { return checkRule(b, base); } catch (e) { throw e instanceof RuleError ? new HttpError(400, e.message) : e; } };
+const saveRule = (v) => [v.scope, v.scope_id, v.field, v.cond, JSON.stringify(v.words), v.whole_word ? 1 : 0, v.action, v.enabled ? 1 : 0];
+
+async function rulesApi(req, D, route) {
+  if (route === '/api/rules') {
+    if (req.method === 'GET') return json({ rules: (await loadRules(D)).map(ruleRow) });
+    if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+    const v = ruleBody(await jsonBody(req));
+    await checkPlace(D, v);
+    if ((await D.prepare('SELECT COUNT(*) AS n FROM rules').first()).n >= MAX_RULES) throw new HttpError(400, 'too many rules (max ' + MAX_RULES + ')');
+    const r = await D.prepare('INSERT INTO rules (scope, scope_id, field, cond, words, whole_word, action, enabled, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(...saveRule(v), Date.now()).run();
+    return json({ ...ruleRow({ ...v, id: r.meta.last_row_id }) }, 201);
+  }
+  // POST /api/rules/preview {rule fields}: which of the 100 most recent articles in that place the rule would catch
+  // (what it hides, marks or stars; for "show only" the articles that do not match, which it hides).
+  if (route === '/api/rules/preview') {
+    if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+    const v = ruleBody(await jsonBody(req));
+    await checkPlace(D, v);
+    const where = [], args = [];
+    if (v.scope === 'feed') { where.push('a.feed_id = ?'); args.push(v.scope_id); }
+    else if (v.scope === 'folder') { where.push('f.folder_id = ?'); args.push(v.scope_id); }
+    const rows = (await D.prepare(`SELECT a.id, a.feed_id, a.title, a.author, a.text, a.categories FROM articles a JOIN feeds f ON f.id = a.feed_id
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY a.published DESC, a.id DESC LIMIT 100`).bind(...args).all()).results;
+    const rule = { ...v, id: 0 }, caught = rows.filter((a) => matches(rule, a) !== (v.action === 'only'));
+    return json({ checked: rows.length, count: caught.length, articles: caught.slice(0, 10).map((a) => ({ id: a.id, feed_id: a.feed_id, title: a.title })) });
+  }
+  // POST /api/rules/apply {after, rule_id?}: checks the stored articles with id above `after` against all rules, a batch per call.
+  // Hiding is worked out again for every article; mark read / star only follow `rule_id` (the rule just made or changed), so
+  // an article someone un-starred is not starred again. Answers `next` (the cursor for the next call, null when done).
+  if (route === '/api/rules/apply') {
+    if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+    const b = await jsonBody(req), after = Number.isInteger(b.after) && b.after > 0 ? b.after : 0;
+    const rules = await loadRules(D), acts = Number.isInteger(b.rule_id) ? b.rule_id : null;
+    const rows = (await D.prepare(`SELECT a.id, a.feed_id, a.title, a.author, a.text, a.categories, a.read, a.starred, a.hidden_by, f.folder_id
+      FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id > ? ORDER BY a.id LIMIT ?`).bind(after, APPLY_BATCH + 1).all()).results;
+    const more = rows.length > APPLY_BATCH;
+    if (more) rows.pop();
+    const upd = D.prepare('UPDATE articles SET hidden_by = ?, read = ?, starred = ? WHERE id = ?'), stmts = [];
+    for (const a of rows) {
+      const r = evaluate(rules, a, { id: a.feed_id, folder_id: a.folder_id }, acts);
+      const read = a.read || r.read ? 1 : 0, starred = a.starred || r.starred ? 1 : 0;
+      if (r.hidden_by !== a.hidden_by || read !== a.read || starred !== a.starred) stmts.push(upd.bind(r.hidden_by, read, starred, a.id));
+    }
+    if (stmts.length) await D.batch(stmts);
+    return json({ changed: stmts.length, next: more ? rows[rows.length - 1].id : null });
+  }
+  const m = route.match(/^\/api\/rules\/(\d+)$/);
+  if (!m) return null;
+  const id = Number(m[1]);
+  const cur = (await loadRules(D)).find((r) => r.id === id);
+  if (!cur) throw new HttpError(404, 'not found');
+  if (req.method === 'PATCH') {
+    const v = ruleBody(await jsonBody(req), cur);
+    await checkPlace(D, v);
+    await D.prepare('UPDATE rules SET scope = ?, scope_id = ?, field = ?, cond = ?, words = ?, whole_word = ?, action = ?, enabled = ? WHERE id = ?').bind(...saveRule(v), id).run();
+    return json(ruleRow({ ...v, id }));
+  }
+  if (req.method === 'DELETE') {
+    await D.batch([D.prepare('UPDATE articles SET hidden_by = NULL WHERE hidden_by = ?').bind(id), D.prepare('DELETE FROM rules WHERE id = ?').bind(id)]);
+    return json({ ok: true });
+  }
+  return new Response('Method not allowed', { status: 405 });
+}
 // POST /api/refresh {since?, feed_id?}: fetches the oldest-fetched feeds (up to FEEDS_PER_RUN) that were not fetched
 // since `since` (a server time, returned by the first call). The page calls it until `remaining` is 0.
 async function refreshApi(req, env, D) {
@@ -329,11 +421,11 @@ async function opmlApi(req, D) {
   return json({ added, skipped: found.length - added, folders: newFolders });
 }
 
-// Removes read, unstarred articles past the retention. Starred and unread ones stay. Runs about once a day.
+// Removes read (or hidden), unstarred articles past the retention. Starred and unread ones stay. Runs about once a day.
 async function prune(D, now) {
   const last = await D.prepare("SELECT v FROM meta WHERE k = 'pruned'").first();
   if (last && now - Number(last.v) < 20 * 3600000) return 0;
-  const r = await D.prepare('DELETE FROM articles WHERE read = 1 AND starred = 0 AND published < ?').bind(now - RETENTION).run();
+  const r = await D.prepare('DELETE FROM articles WHERE (read = 1 OR hidden_by IS NOT NULL) AND starred = 0 AND published < ?').bind(now - RETENTION).run();
   await D.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('pruned', ?)").bind(String(now)).run();
   return r.meta.changes;
 }
@@ -355,6 +447,7 @@ async function app(req, env, route) {
   if (route.startsWith('/api/feeds')) r = await feedsApi(req, D, route, env);
   else if (route.startsWith('/api/folders')) r = await foldersApi(req, D, route);
   else if (route.startsWith('/api/articles')) r = await articlesApi(req, D, route, url);
+  else if (route.startsWith('/api/rules')) r = await rulesApi(req, D, route);
   else if (route === '/api/refresh') r = await refreshApi(req, env, D);
   else if (route === '/api/opml') r = await opmlApi(req, D);
   return r || json({ error: 'not found' }, 404);

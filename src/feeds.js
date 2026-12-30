@@ -49,7 +49,8 @@ function parseJsonFeed(t) {
         : typeof i.summary === 'string' ? '<p>' + esc(i.summary) + '</p>' : '';
     if (typeof i.image === 'string' && !/<img/i.test(html)) html = `<img src="${esc(i.image)}">` + html;
     const a = (i.authors && i.authors[0]) || i.author || {};
-    return { guid: String(i.id ?? link ?? ''), title: strip(i.title), link, author: strip(a.name), published: date(i.date_published || i.date_modified), html };
+    return { guid: String(i.id ?? link ?? ''), title: strip(i.title), link, author: strip(a.name), published: date(i.date_published || i.date_modified), html,
+      categories: (Array.isArray(i.tags) ? i.tags : []).filter((t) => typeof t === 'string').map(strip) };
   });
   return { title: strip(f.title), site: typeof f.home_page_url === 'string' ? f.home_page_url : '', items };
 }
@@ -68,7 +69,7 @@ export function parseFeed(input) {
   if (atom) { const l = allTags(head, 'link').find((x) => !x.attrs.rel || x.attrs.rel === 'alternate'); site = l ? l.attrs.href || '' : ''; }
   else site = text(head, 'link');
   const items = blocks.map((b) => {
-    let link, author, html, published, guid;
+    let link, author, html, published, guid, categories;
     if (atom) {
       const l = allTags(b, 'link').find((x) => !x.attrs.rel || x.attrs.rel === 'alternate');
       link = l ? l.attrs.href || '' : '';
@@ -77,19 +78,21 @@ export function parseFeed(input) {
       const c = tag(b, 'content') || tag(b, 'summary');
       html = c && c.body != null ? (c.attrs.type === 'xhtml' ? c.body : txt(c.body)) : '';
       published = date(text(b, 'published', 'updated'));
+      categories = allTags(b, 'category').map((c) => c.attrs.label || c.attrs.term || '');
     } else {
       link = text(b, 'link');
       guid = text(b, 'guid') || link;
       author = text(b, 'dc:creator', 'author');
       html = text(b, 'content:encoded', 'description');
       published = date(text(b, 'pubDate', 'dc:date'));
+      categories = allTags(b, 'category').map((c) => (c.body == null ? '' : txt(c.body)));
     }
     if (!/<img/i.test(html)) { // a picture that only comes as an enclosure or media tag
       const m = [...allTags(b, 'media:content'), ...allTags(b, 'media:thumbnail'), ...allTags(b, 'enclosure')]
         .find((x) => x.attrs.url && (/^image\//.test(x.attrs.type || '') || x.attrs.medium === 'image' || /\.(jpe?g|png|gif|webp)(\?|$)/i.test(x.attrs.url)));
       if (m) html = `<img src="${esc(m.attrs.url)}">` + html;
     }
-    return { guid: guid || text(b, 'title'), title: strip(text(b, 'title')), link, author: strip(author), published, html };
+    return { guid: guid || text(b, 'title'), title: strip(text(b, 'title')), link, author: strip(author), published, html, categories: categories.map(strip).filter(Boolean) };
   });
   if (first < 0 && !/<channel[\s>]|<feed[\s>]|<rdf:RDF/i.test(top)) throw new FeedError('not a feed');
   return { title: strip(text(head, 'title')), site, items };

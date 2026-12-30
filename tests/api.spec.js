@@ -2,7 +2,7 @@ const { test, expect, login, waitLog, logs, BASE, rss, atom, jsonfeed } = requir
 
 test('every API route refuses a request without login', async ({ playwright, baseURL }) => {
   const anon = await playwright.request.newContext({ baseURL, extraHTTPHeaders: { 'Cf-Access-Jwt-Assertion': '' } });
-  for (const [m, p] of [['get', '/api/feeds'], ['post', '/api/feeds'], ['post', '/api/feeds/discover'], ['patch', '/api/feeds/1'], ['delete', '/api/feeds/1'], ['post', '/api/folders'], ['patch', '/api/folders/1'], ['delete', '/api/folders/1'], ['get', '/api/articles'], ['get', '/api/articles/1'], ['patch', '/api/articles/1'], ['post', '/api/articles/read'], ['post', '/api/refresh'], ['get', '/api/opml'], ['post', '/api/opml'], ['get', '/api/me'], ['post', '/api/log'], ['get', '/api/nothing']]) {
+  for (const [m, p] of [['get', '/api/feeds'], ['post', '/api/feeds'], ['post', '/api/feeds/discover'], ['patch', '/api/feeds/1'], ['delete', '/api/feeds/1'], ['post', '/api/folders'], ['patch', '/api/folders/1'], ['delete', '/api/folders/1'], ['get', '/api/articles'], ['get', '/api/articles/1'], ['patch', '/api/articles/1'], ['post', '/api/articles/read'], ['get', '/api/rules'], ['post', '/api/rules'], ['patch', '/api/rules/1'], ['delete', '/api/rules/1'], ['post', '/api/rules/preview'], ['post', '/api/rules/apply'], ['post', '/api/refresh'], ['get', '/api/opml'], ['post', '/api/opml'], ['get', '/api/me'], ['post', '/api/log'], ['get', '/api/nothing']]) {
     expect((await anon[m](p)).status(), `${m} ${p}`).toBe(403);
   }
 });
@@ -370,4 +370,165 @@ test('a large feed is cut off in the middle of an article: only complete article
 test('a large JSON Feed, or a large file that is no feed, still fails with "too large"', async ({ api, site, request }) => {
   site.set('/big.json', jsonfeed('Big', Array.from({ length: 40 }, (_, i) => ({ id: 'j' + i, title: 'J' + i, html: 'y'.repeat(100_000) }))), { type: 'application/feed+json' });
   expect((await (await request.post('/api/feeds', { headers: H, data: { url: site.url('/big.json') } })).json()).error).toBe('too large');
+});
+
+// ---- Filter rules
+const rule = (o) => ({ scope: 'all', field: 'title', cond: 'contains', words: ['x'], whole_word: false, action: 'hide', ...o });
+const applyAll = async (api, rule_id) => { for (let after = 0; ;) { const d = await (await api.post('/api/rules/apply', { after, rule_id })).json(); if (!d.next) return; after = d.next; } };
+const mk = async (api, h, o) => (await (await api.post('/api/rules', rule(o))).json());
+const titles = async (api, q = 'filter=all') => ids(await api.articles(q)).sort();
+const items = [
+  { id: '1', title: 'Café opening in Paris', cats: ['Food', 'Travel'], author: 'Ann' },
+  { id: '2', title: 'Sports roundup', cats: ['Sport'], author: 'Bob' },
+  { id: '3', title: 'Catalog of cats', html: '<p>Mostly about cats and dogs</p>', cats: ['Pets'], author: 'Cy' },
+  { id: '4', title: 'The cat sat', html: '<p>Nothing here</p>', cats: [], author: 'Ann' },
+];
+const setup = async (api, site) => { site.set('/f', rss('F', items)); return api.addFeed(site.url('/f')); };
+
+test('rules: validation, listing, change and removal', async ({ api, site }) => {
+  const f = await setup(api, site);
+  for (const bad of [{ action: 'nope' }, { field: 'link' }, { cond: 'is' }, { words: [] }, { words: ['  '] }, { words: 'x' }, { scope: 'feed' }, { scope: 'feed', scope_id: 9999 }, { scope: 'folder', scope_id: 9999 }, { scope: 'x' }])
+    expect((await api.post('/api/rules', rule(bad))).status(), JSON.stringify(bad)).toBe(400);
+  const r = await mk(api, 0, { scope: 'feed', scope_id: f.id, words: [' Foo ', 'bar'] });
+  expect(r).toMatchObject({ scope: 'feed', scope_id: f.id, words: ['Foo', 'bar'], enabled: true, action: 'hide' });
+  expect((await (await api.patch('/api/rules/' + r.id, { action: 'star', enabled: false })).json())).toMatchObject({ action: 'star', enabled: false, words: ['Foo', 'bar'] });
+  expect((await api.patch('/api/rules/' + r.id, { field: 'bad' })).status()).toBe(400);
+  expect((await api.patch('/api/rules/99999', { enabled: true })).status()).toBe(404);
+  expect((await api.get('/api/rules')).rules.map((x) => x.id)).toEqual([r.id]);
+  expect((await api.del('/api/rules/' + r.id)).status()).toBe(200);
+  expect((await api.del('/api/rules/' + r.id)).status()).toBe(404);
+  expect((await api.get('/api/rules')).rules).toEqual([]);
+});
+
+test('rules: contains and doesn\'t contain, every field, case, accents and whole word', async ({ api, site }) => {
+  const f = await setup(api, site);
+  const hidden = async (o) => {
+    const r = await mk(api, 0, { scope: 'feed', scope_id: f.id, ...o });
+    await applyAll(api);
+    const h = await titles(api, 'filter=hidden');
+    await api.del('/api/rules/' + r.id); await applyAll(api);
+    expect(await titles(api, 'filter=hidden')).toEqual([]);
+    return h;
+  };
+  expect(await hidden({ words: ['CAFE'] })).toEqual(['Café opening in Paris']);            // case and accents
+  expect(await hidden({ words: ['café'] })).toEqual(['Café opening in Paris']);
+  expect(await hidden({ words: ['cat'] })).toEqual(['Catalog of cats', 'The cat sat']);   // part of a word
+  expect(await hidden({ words: ['cat'], whole_word: true })).toEqual(['The cat sat']);     // whole word
+  expect(await hidden({ words: ['sport', 'paris'] })).toEqual(['Café opening in Paris', 'Sports roundup']); // any word
+  expect(await hidden({ field: 'text', words: ['dogs'] })).toEqual(['Catalog of cats']);
+  expect(await hidden({ field: 'author', words: ['ann'] })).toEqual(['Café opening in Paris', 'The cat sat']);
+  expect(await hidden({ field: 'category', words: ['travel'] })).toEqual(['Café opening in Paris']);
+  expect(await hidden({ field: 'category', words: ['sport'], whole_word: true })).toEqual(['Sports roundup'].slice(0, 1));
+  expect(await hidden({ field: 'category', words: ['food', 'pets'] })).toEqual(['Café opening in Paris', 'Catalog of cats']);
+  expect(await hidden({ cond: 'not_contains', words: ['cat'] })).toEqual(['Café opening in Paris', 'Sports roundup']);
+  expect(await hidden({ cond: 'not_contains', field: 'author', words: ['ann', 'bob'] })).toEqual(['Catalog of cats']);
+});
+
+test('rules: hide, mark as read, star and show only', async ({ api, site }) => {
+  const f = await setup(api, site);
+  const hide = await mk(api, 0, { words: ['sport'], action: 'hide' });
+  const read = await mk(api, 0, { words: ['paris'], action: 'read' });
+  const star = await mk(api, 0, { words: ['dogs'], field: 'text', action: 'star' });
+  await applyAll(api, read.id); await applyAll(api, star.id);
+  let all = await api.articles('filter=all');
+  expect(ids(all).sort()).toEqual(['Café opening in Paris', 'Catalog of cats', 'The cat sat']);   // hidden one is not in the list
+  expect(all.find((a) => a.title.startsWith('Café'))).toMatchObject({ read: 1, hidden_by: null });
+  expect(all.find((a) => a.title.startsWith('Catalog'))).toMatchObject({ starred: 1 });
+  expect(ids(await api.articles('filter=unread')).sort()).toEqual(['Catalog of cats', 'The cat sat']);
+  const h = await api.articles('filter=hidden');
+  expect(h.map((a) => [a.title, a.hidden_by])).toEqual([['Sports roundup', hide.id]]);
+  expect((await api.feeds()).feeds[0].unread).toBe(2);                      // hidden does not count as unread
+  // show only: hide everything in the place that does not match
+  await api.del('/api/rules/' + hide.id);
+  const only = await mk(api, 0, { scope: 'feed', scope_id: f.id, words: ['cat'], action: 'only', field: 'title' });
+  await applyAll(api);
+  expect(await titles(api)).toEqual(['Catalog of cats', 'The cat sat']);
+  expect((await api.articles('filter=hidden')).map((a) => a.hidden_by)).toEqual([only.id, only.id]);
+  // turning a rule off brings back what it hid; a later change hides again
+  await api.patch('/api/rules/' + only.id, { enabled: false }); await applyAll(api);
+  expect((await titles(api)).length).toBe(4);
+  await api.patch('/api/rules/' + only.id, { enabled: true }); await applyAll(api);
+  expect((await titles(api)).length).toBe(2);
+  await api.del('/api/rules/' + only.id); await applyAll(api);
+  expect((await titles(api)).length).toBe(4);
+});
+
+test('rules: applied when an article is stored; scopes; the read-all call skips hidden ones', async ({ api, site, request }) => {
+  const folder = await (await api.post('/api/folders', { name: 'News' })).json();
+  site.set('/a', rss('A', [{ id: '1', title: 'Alpha one' }]));
+  site.set('/b', rss('B', [{ id: '1', title: 'Alpha two' }]));
+  const a = await api.addFeed(site.url('/a'), { folder_id: folder.id });
+  const hideAlpha = await mk(api, 0, { scope: 'folder', scope_id: folder.id, words: ['alpha'], action: 'hide' });
+  await applyAll(api, hideAlpha.id);  // a new rule also applies to what is already stored
+  await mk(api, 0, { scope: 'all', words: ['beta'], action: 'star' });
+  await mk(api, 0, { scope: 'feed', scope_id: a.id, words: ['gamma'], action: 'read' });
+  site.set('/a', rss('A', [{ id: '1', title: 'Alpha one' }, { id: '2', title: 'Alpha three' }, { id: '3', title: 'Beta in folder' }, { id: '4', title: 'Gamma there' }]));
+  const b = await api.addFeed(site.url('/b'));  // outside the folder: the folder rule does not touch it
+  await request.get(SCHEDULED, { headers: H });
+  await waitLog((l) => l.event === 'scheduled' && l.added === 3);
+  expect(await titles(api, `feed=${b.id}&filter=all`)).toEqual(['Alpha two']);
+  const inA = await api.articles(`feed=${a.id}&filter=all`);
+  expect(ids(inA).sort()).toEqual(['Beta in folder', 'Gamma there']);
+  expect(inA.find((x) => x.title === 'Beta in folder').starred).toBe(1);
+  expect(inA.find((x) => x.title === 'Gamma there').read).toBe(1);
+  expect((await api.articles(`feed=${a.id}&filter=hidden`)).length).toBe(2); // stored, not deleted
+  const fs = (await api.feeds()).feeds;
+  expect(fs.find((x) => x.id === a.id).unread).toBe(1);
+  expect((await (await api.post('/api/articles/read', { feed_id: a.id })).json()).changed).toBe(1);
+  expect((await api.articles(`feed=${a.id}&filter=hidden`)).every((x) => x.read === 0)).toBe(true);
+  // moving a feed out of the folder and re-checking brings its articles back
+  await api.patch('/api/feeds/' + a.id, { folder_id: null }); await applyAll(api);
+  expect((await titles(api, `feed=${a.id}&filter=all`)).length).toBe(4);
+  // removing the folder removes its rule
+  await api.patch('/api/feeds/' + a.id, { folder_id: folder.id }); await applyAll(api);
+  expect((await api.articles(`feed=${a.id}&filter=hidden`)).length).toBe(2);
+  await api.del('/api/folders/' + folder.id);
+  expect((await api.get('/api/rules')).rules.some((r) => r.scope === 'folder')).toBe(false);
+  expect((await api.articles(`feed=${a.id}&filter=hidden`)).length).toBe(0);
+});
+
+test('rules: when rules disagree, star wins over hide', async ({ api, site }) => {
+  await setup(api, site);
+  await mk(api, 0, { words: ['cat'], action: 'hide' });
+  const star = await mk(api, 0, { words: ['catalog'], action: 'star' });
+  await applyAll(api, star.id);
+  const all = await api.articles('filter=all');
+  expect(ids(all).sort()).toEqual(['Café opening in Paris', 'Catalog of cats', 'Sports roundup']);  // "The cat sat" is hidden, "Catalog" is not
+  expect(all.find((a) => a.title === 'Catalog of cats')).toMatchObject({ starred: 1, hidden_by: null });
+  expect(ids(await api.articles('filter=hidden'))).toEqual(['The cat sat']);
+  // and when the article is stored
+  await api.patch('/api/rules/' + star.id, { words: ['sat'] }); // starring now matches "The cat sat" only; Catalog is hidden again
+  await applyAll(api, star.id);
+  expect(ids(await api.articles('filter=hidden'))).toEqual(['Catalog of cats']);
+  expect(ids(await api.articles('filter=starred'))).toEqual(['The cat sat']);   // star wins: not hidden any more
+});
+
+test('rules: a star rule that later changes does not star again what was un-starred', async ({ api, site }) => {
+  await setup(api, site);
+  const star = await mk(api, 0, { words: ['sport'], action: 'star' });
+  await applyAll(api, star.id);
+  const a = (await api.articles('filter=starred'))[0];
+  await api.patch('/api/articles/' + a.id, { starred: false });
+  const other = await mk(api, 0, { words: ['paris'], action: 'hide' });
+  await applyAll(api, other.id);
+  expect(await api.articles('filter=starred')).toEqual([]);
+});
+
+test('rules: preview shows what a rule would catch, with no changes', async ({ api, site }) => {
+  const f = await setup(api, site);
+  const p = async (o) => (await (await api.post('/api/rules/preview', rule(o))).json());
+  expect(await p({ words: ['cat'] })).toMatchObject({ checked: 4, count: 2 });
+  expect((await p({ words: ['cat'], whole_word: true })).articles.map((a) => a.title)).toEqual(['The cat sat']);
+  expect(await p({ words: ['cat'], action: 'only' })).toMatchObject({ count: 2 });         // show only: the ones it would hide
+  expect(await p({ words: ['cat'], scope: 'feed', scope_id: f.id, cond: 'not_contains' })).toMatchObject({ count: 2 });
+  expect(await p({ words: ['cat'], scope: 'feed', scope_id: f.id + 1000 })).toEqual({ error: 'unknown feed' });
+  expect((await api.post('/api/rules/preview', rule({ words: [] }))).status()).toBe(400);
+  expect((await api.articles('filter=hidden')).length).toBe(0);
+  expect((await api.get('/api/rules')).rules).toEqual([]);
+});
+
+test('rules: old databases get the new columns and keep their articles', async ({ api, site }) => {
+  const f = await setup(api, site);
+  expect((await titles(api)).length).toBe(4);                        // hidden_by NULL (as in rows from before this version) counts as not hidden
+  expect((await api.feeds()).feeds.find((x) => x.id === f.id).unread).toBe(4);
 });
