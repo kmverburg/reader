@@ -1,4 +1,4 @@
-const APP_VERSION = '2';
+const APP_VERSION = '3';
 // Browser errors go to /api/log (the Worker logs them as errors with source "client"). Only message, stack,
 // page path and app version are sent, never user data. Max 5 per page load.
 let reports = 0;
@@ -98,11 +98,44 @@ async function loadFeeds() {
   if (S.view.type === 'folder' && !S.folders.some((f) => f.id === S.view.id)) S.view = { type: 'all' };
   renderTree(); renderTitle();
 }
+// What a stored failure reason means, in plain words. A Reddit feed gets its own text: no new address helps there.
+const isReddit = (u) => { try { const h = new URL(u).hostname; return h === 'reddit.com' || h.endsWith('.reddit.com'); } catch { return false; } };
+function explain(f) {
+  const e = f.error || '', code = (e.match(/^HTTP (\d+)$/) || [])[1];
+  if (isReddit(f.url)) return 'Reddit ended its RSS feeds in November 2026, so this feed will not work again and a new address will not help.';
+  if (code === '404' || code === '410') return 'This address does not exist any more. The site may have moved or removed the feed.';
+  if (code === '401' || code === '403') return 'The site refuses Reader. It may block feed readers or need a login.';
+  if (code === '429') return 'The site says Reader asks too often. Reader tries again later.';
+  if (code && code[0] === '5') return 'The site has a problem on its side. This often passes by itself.';
+  if (e === 'could not connect' || e === 'timed out' || e === 'download failed') return 'Reader cannot connect to the site, or it takes too long to answer.';
+  if (e === 'not a feed') return 'This address is not a feed. It may be a web page or another kind of file.';
+  if (e === 'too large') return 'This feed is too large for Reader to read.';
+  return 'Reader could not read this feed.';
+}
+const when = (ms) => new Date(ms).toLocaleString();
+function renderFail() {
+  const box = $('feedFail'), f = S.view.type === 'feed' && feedOf(S.view.id);
+  box.textContent = '';
+  box.hidden = !(f && f.error);
+  if (box.hidden) return;
+  const since = f.first_failed ? 'Failing since ' + when(f.first_failed) : f.last_fetched ? 'Last tried ' + when(f.last_fetched) : '';
+  const worked = f.last_ok ? 'last worked ' + when(f.last_ok) : 'no successful fetch known';
+  const b = (text, cls, fn) => { const x = el('button', { type: 'button', textContent: text, className: cls || '' }); x.onclick = fn; return x; };
+  box.append(el('p', { textContent: explain(f) }),
+    el('p', { className: 'when', textContent: [since, worked].filter(Boolean).join(' · ') }),
+    el('p', { className: 'tech', textContent: 'Technical reason: ' + f.error + (f.fail_count > 1 ? ' (' + f.fail_count + ' times)' : '') }),
+    el('div', { className: 'acts' }, b('Change address', 'primary', () => openFeed(true)), b('Try again', '', retryFeed), b('Remove feed', 'danger', removeFeed)));
+}
+async function retryFeed() {
+  const id = S.view.id;
+  try { await api('/api/refresh', { method: 'POST', body: { feed_id: id } }); await loadFeeds(); await loadList(true); } catch (e) { fail(e); }
+}
 function renderTitle() {
   const v = S.view;
   $('title').textContent = v.type === 'all' ? 'All articles' : v.type === 'feed' ? (feedOf(v.id) || {}).title : (S.folders.find((f) => f.id === v.id) || {}).name;
   $('more').hidden = v.type === 'all';
   $('more').setAttribute('aria-label', v.type === 'feed' ? 'Feed options' : 'Folder options');
+  renderFail();
 }
 function select(view) {
   S.view = view; document.body.classList.remove('nav');
@@ -387,26 +420,52 @@ function takeShare() {
   if (u) { openAdd(u); discoverFeeds(true); }
 }
 
-$('more').onclick = () => {
-  if (S.view.type === 'feed') {
-    const f = feedOf(S.view.id);
-    $('feedTitle').value = f.title; folderOptions($('feedFolder'), f.folder_id);
-    $('feedMsg').textContent = f.error ? 'Last fetch failed: ' + f.error : ''; $('feedMsg').className = 'msg' + (f.error ? ' bad' : '');
-    $('dFeed').showModal();
-  } else openFolder(S.folders.find((f) => f.id === S.view.id));
+function openFeed(focusUrl) {
+  const f = feedOf(S.view.id);
+  $('feedTitle').value = f.title; folderOptions($('feedFolder'), f.folder_id); $('feedUrl').value = f.url; $('feedChoices').textContent = ''; $('feedCopy').textContent = 'Copy';
+  const site = f.site_url && safeUrl(f.site_url);
+  $('feedSite').hidden = !(site && site.protocol !== 'mailto:'); if (!$('feedSite').hidden) $('feedSite').href = site.href;
+  $('feedMsg').textContent = f.error ? 'Last fetch failed: ' + f.error : ''; $('feedMsg').className = 'msg' + (f.error ? ' bad' : '');
+  $('dFeed').showModal();
+  if (focusUrl) { $('feedUrl').focus(); $('feedUrl').select(); }
+}
+$('more').onclick = () => { if (S.view.type === 'feed') openFeed(false); else openFolder(S.folders.find((f) => f.id === S.view.id)); };
+$('feedCopy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('feedUrl').value); $('feedCopy').textContent = 'Copied'; }
+  catch { $('feedUrl').focus(); $('feedUrl').select(); $('feedCopy').textContent = 'Select and copy'; }
 };
+// Saving: an unchanged address just saves name and folder. A new address (a feed or a normal website) is looked up
+// like "+ Feed"; the server tests it before saving, so a failing address leaves the old one in place.
 $('fFeed').onsubmit = async (ev) => {
   ev.preventDefault();
+  const f = feedOf(S.view.id), msg = $('feedMsg'), choices = $('feedChoices'), url = $('feedUrl').value.trim();
+  choices.textContent = ''; msg.className = 'msg';
+  const save = async (u) => {
+    await api('/api/feeds/' + f.id, { method: 'PATCH', body: { title: $('feedTitle').value, folder_id: folderVal($('feedFolder')), ...(u ? { url: u } : {}) } });
+    const moved = f.folder_id !== folderVal($('feedFolder')) && S.rules.length;
+    $('dFeed').close(); await loadFeeds(); if (u) await loadList(true); if (moved) await applyRules();
+  };
+  const bad = (e) => { msg.className = 'msg bad'; msg.textContent = e.message; };
+  $('feedGo').disabled = true;
   try {
-    await api('/api/feeds/' + S.view.id, { method: 'PATCH', body: { title: $('feedTitle').value, folder_id: folderVal($('feedFolder')) } });
-    const moved = feedOf(S.view.id).folder_id !== folderVal($('feedFolder')) && S.rules.length;
-    $('dFeed').close(); await loadFeeds(); if (moved) await applyRules();
-  } catch (e) { $('feedMsg').className = 'msg bad'; $('feedMsg').textContent = e.message; }
+    if (!url || url === f.url) return await save();
+    msg.textContent = 'Testing the new address…';
+    const { feeds } = await api('/api/feeds/discover', { method: 'POST', body: { url } });
+    if (!feeds.length) throw new ApiError('No feed found at this address. The old address is kept.');
+    if (feeds.length === 1) return await save(feeds[0].url);
+    msg.textContent = 'This site has several feeds. Choose one:';
+    for (const c of feeds) {
+      const b = el('button', { type: 'button', textContent: c.title || c.url });
+      b.onclick = () => save(c.url).catch(bad);
+      choices.append(el('li', {}, b));
+    }
+  } catch (e) { bad(e); } finally { $('feedGo').disabled = false; }
 };
-$('feedDel').onclick = async () => {
+async function removeFeed() {
   if (!confirm('Remove this feed and its articles?')) return;
   try { await api('/api/feeds/' + S.view.id, { method: 'DELETE' }); $('dFeed').close(); S.view = { type: 'all' }; await loadFeeds(); await loadList(true); await loadRules(); } catch (e) { fail(e); }
-};
+}
+$('feedDel').onclick = removeFeed;
 
 let editFolder = null;
 function openFolder(fo) {

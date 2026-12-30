@@ -43,7 +43,7 @@ async function clientLog(req, route) {
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)',
   `CREATE TABLE IF NOT EXISTS feeds (id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL DEFAULT '', site_url TEXT NOT NULL DEFAULT '',
-    folder_id INTEGER, etag TEXT, last_modified TEXT, last_fetched INTEGER NOT NULL DEFAULT 0, error TEXT, fail_count INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL)`,
+    folder_id INTEGER, etag TEXT, last_modified TEXT, last_fetched INTEGER NOT NULL DEFAULT 0, error TEXT, fail_count INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, first_failed INTEGER, last_ok INTEGER)`,
   `CREATE TABLE IF NOT EXISTS articles (id INTEGER PRIMARY KEY, feed_id INTEGER NOT NULL, guid TEXT NOT NULL, title TEXT NOT NULL, link TEXT, author TEXT,
     published INTEGER NOT NULL, content TEXT, text TEXT, read INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, UNIQUE (feed_id, guid))`,
   'CREATE INDEX IF NOT EXISTS articles_published ON articles (published)',
@@ -53,19 +53,25 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY, scope TEXT NOT NULL, scope_id INTEGER, field TEXT NOT NULL, cond TEXT NOT NULL, words TEXT NOT NULL,
     whole_word INTEGER NOT NULL DEFAULT 0, action TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL)`,
 ];
-// Columns added after version 1 (the tables above are only created when missing): added to existing databases, old rows keep NULL.
-// articles.hidden_by is the id of the rule that hides the article (NULL: not hidden); articles.categories is the feed's categories, one per line.
-async function migrate(D) {
-  const have = new Set((await D.prepare("SELECT name FROM pragma_table_info('articles')").all()).results.map((r) => r.name));
-  for (const [col, type] of [['categories', 'TEXT'], ['hidden_by', 'INTEGER']]) {
-    if (!have.has(col)) await D.prepare(`ALTER TABLE articles ADD COLUMN ${col} ${type}`).run().catch((e) => { if (!/duplicate column/i.test(String(e && e.message))) throw e; });
+// Columns added after version 1: older databases get them with ALTER TABLE (data is kept).
+async function migrate(DB) {
+  const cols = new Set((await DB.prepare('PRAGMA table_info(feeds)').all()).results.map((c) => c.name));
+  if (!cols.has('first_failed')) await DB.prepare('ALTER TABLE feeds ADD COLUMN first_failed INTEGER').run();
+  if (!cols.has('last_ok')) {
+    await DB.prepare('ALTER TABLE feeds ADD COLUMN last_ok INTEGER').run();
+    await DB.prepare('UPDATE feeds SET last_ok = last_fetched WHERE error IS NULL AND last_fetched > 0').run();
   }
-  await D.prepare('CREATE INDEX IF NOT EXISTS articles_hidden ON articles (hidden_by) WHERE hidden_by IS NOT NULL').run();
+  const have = new Set((await DB.prepare("SELECT name FROM pragma_table_info('articles')").all()).results.map((r) => r.name));
+  for (const [col, type] of [['categories', 'TEXT'], ['hidden_by', 'INTEGER']]) {
+    if (!have.has(col)) await DB.prepare(`ALTER TABLE articles ADD COLUMN ${col} ${type}`).run().catch((e) => { if (!/duplicate column/i.test(String(e && e.message))) throw e; });
+  }
+  await DB.prepare('CREATE INDEX IF NOT EXISTS articles_hidden ON articles (hidden_by) WHERE hidden_by IS NOT NULL').run();
 }
 let schemaReady;
 const db = (env) => (schemaReady ||= env.DB.batch(SCHEMA.map((q) => env.DB.prepare(q))).then(() => migrate(env.DB)).catch((e) => { schemaReady = null; throw e; })).then(() => env.DB);
 
-class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+// logMessage: what the log gets when the message holds user text (a feed name).
+class HttpError extends Error { constructor(status, message, logMessage) { super(message); this.status = status; this.logMessage = logMessage; } }
 const DAY = 86400000;
 const RETENTION = 90 * DAY; // read, unstarred articles older than this are removed
 const FEEDS_PER_RUN = 5;    // feeds fetched per scheduled run or refresh call (50 outside requests per run)
@@ -95,32 +101,33 @@ async function refreshFeed(env, feed) {
     if (feed.last_modified) headers['If-Modified-Since'] = feed.last_modified;
     const r = await download(feed.url, { headers });
     if (r.text === null) { // not modified
-      await D.prepare('UPDATE feeds SET last_fetched = ?, error = NULL, fail_count = 0 WHERE id = ?').bind(now, feed.id).run();
+      await D.prepare('UPDATE feeds SET last_fetched = ?, last_ok = ?, first_failed = NULL, error = NULL, fail_count = 0 WHERE id = ?').bind(now, now, feed.id).run();
       return { ok: true, added: 0 };
     }
     const parsed = parseFeed(r.text);
     const added = await storeItems(D, feed, parsed, now);
-    await D.prepare(`UPDATE feeds SET last_fetched = ?, etag = ?, last_modified = ?, error = NULL, fail_count = 0,
+    await D.prepare(`UPDATE feeds SET last_fetched = ?, last_ok = ?, first_failed = NULL, etag = ?, last_modified = ?, error = NULL, fail_count = 0,
       title = CASE WHEN title = '' THEN ? ELSE title END, site_url = CASE WHEN site_url = '' THEN ? ELSE site_url END WHERE id = ?`)
-      .bind(now, r.res.headers.get('etag'), r.res.headers.get('last-modified'), parsed.title || new URL(feed.url).hostname, parsed.site, feed.id).run();
+      .bind(now, now, r.res.headers.get('etag'), r.res.headers.get('last-modified'), parsed.title || new URL(feed.url).hostname, parsed.site, feed.id).run();
     return { ok: true, added };
   } catch (e) {
     const reason = e instanceof FeedError ? e.message : 'unexpected error';
     // The feed address can carry a token, so only the feed id and the reason are logged.
     log(e instanceof FeedError ? 'warn' : 'error', 'feed fetch failed', 'feed', 0, { event: 'feed_failed', feed_id: feed.id, reason, stack: e instanceof FeedError ? undefined : e && e.stack });
-    try { await D.prepare('UPDATE feeds SET last_fetched = ?, error = ?, fail_count = fail_count + 1 WHERE id = ?').bind(now, reason, feed.id).run(); } catch {}
+    try { await D.prepare('UPDATE feeds SET last_fetched = ?, error = ?, fail_count = fail_count + 1, first_failed = COALESCE(first_failed, ?) WHERE id = ?').bind(now, reason, now, feed.id).run(); } catch {}
     return { ok: false, added: 0 };
   }
 }
 
 // Only articles that are new (and not older than the retention) are written.
 async function storeItems(D, feed, parsed, now) {
-  const have = new Set((await D.prepare('SELECT guid FROM articles WHERE feed_id = ? ORDER BY published DESC LIMIT 300').bind(feed.id).all()).results.map((r) => r.guid));
+  const old = (await D.prepare('SELECT guid, link FROM articles WHERE feed_id = ? ORDER BY published DESC LIMIT 300').bind(feed.id).all()).results;
+  const have = new Set(old.map((r) => r.guid)), links = new Set(old.map((r) => r.link).filter(Boolean)); // the same link under a new id (after an address change) is the same article
   const fresh = [];
   for (const i of parsed.items) {
-    const guid = (i.guid || '').slice(0, 500);
-    if (!guid || have.has(guid) || (i.published != null && i.published < now - RETENTION)) continue;
-    have.add(guid); fresh.push({ ...i, guid });
+    const guid = (i.guid || '').slice(0, 500), link = i.link ? i.link.slice(0, 1000) : '';
+    if (!guid || have.has(guid) || (link && links.has(link)) || (i.published != null && i.published < now - RETENTION)) continue;
+    have.add(guid); if (link) links.add(link); fresh.push({ ...i, guid });
   }
   if (!fresh.length) return 0;
   const ins = D.prepare('INSERT OR IGNORE INTO articles (feed_id, guid, title, link, author, published, content, text, categories, read, starred, hidden_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
@@ -139,13 +146,34 @@ async function storeItems(D, feed, parsed, now) {
 
 const loadRules = async (D) => (await D.prepare('SELECT * FROM rules ORDER BY id').all()).results.map(prepRule);
 
-const feedRow = (r) => ({ id: r.id, url: r.url, title: r.title, site_url: r.site_url, folder_id: r.folder_id, error: r.error, fail_count: r.fail_count });
+const feedRow = (r) => ({ id: r.id, url: r.url, title: r.title, site_url: r.site_url, folder_id: r.folder_id, error: r.error, fail_count: r.fail_count, first_failed: r.first_failed, last_ok: r.last_ok, last_fetched: r.last_fetched });
+
+// Moves a feed to a new address after testing it. Name, folder, articles, read marks and stars stay. If the new
+// address fails, nothing is saved and the reason goes back to the user. The addresses are never logged.
+async function changeAddress(D, feed, input) {
+  let url;
+  try { url = normalizeUrl(input); } catch (e) { throw toFeedError(e); }
+  if (url === feed.url) return;
+  const used = async (u) => {
+    const o = await D.prepare('SELECT title FROM feeds WHERE url = ? AND id != ?').bind(u, feed.id).first();
+    if (o) throw new HttpError(409, 'already used by the feed "' + (o.title || 'untitled') + '"', 'address already used by another feed');
+  };
+  await used(url);
+  let dl, parsed;
+  try { dl = await download(url); parsed = parseFeed(dl.text); } catch (e) { throw toFeedError(e); }
+  if (dl.url && dl.url !== url) await used(dl.url);
+  const now = Date.now();
+  await D.prepare(`UPDATE feeds SET url = ?, etag = ?, last_modified = ?, error = NULL, fail_count = 0, first_failed = NULL, last_fetched = ?, last_ok = ?,
+    site_url = CASE WHEN site_url = '' THEN ? ELSE site_url END WHERE id = ?`)
+    .bind(url, dl.res.headers.get('etag'), dl.res.headers.get('last-modified'), now, now, parsed.site, feed.id).run();
+  await storeItems(D, { ...feed, url }, parsed, now);
+}
 
 async function feedsApi(req, D, route, env) {
   if (route === '/api/feeds') {
     if (req.method === 'GET') {
       const [f, fo, u] = await D.batch([
-        D.prepare('SELECT id, url, title, site_url, folder_id, error, fail_count FROM feeds ORDER BY title COLLATE NOCASE'),
+        D.prepare('SELECT id, url, title, site_url, folder_id, error, fail_count, first_failed, last_ok, last_fetched FROM feeds ORDER BY title COLLATE NOCASE'),
         D.prepare('SELECT id, name FROM folders ORDER BY name COLLATE NOCASE'),
         D.prepare('SELECT feed_id, COUNT(*) AS n FROM articles WHERE read = 0 AND hidden_by IS NULL GROUP BY feed_id'),
       ]);
@@ -167,8 +195,8 @@ async function feedsApi(req, D, route, env) {
       try { dl = await download(url); parsed = parseFeed(dl.text); } catch (e) { throw toFeedError(e); }
       const finalUrl = dl.url && (await D.prepare('SELECT 1 FROM feeds WHERE url = ?').bind(dl.url).first()) ? null : url;
       if (!finalUrl) throw new HttpError(409, 'already added');
-      const r = await D.prepare('INSERT INTO feeds (url, title, site_url, folder_id, etag, last_modified, last_fetched, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-        .bind(url, parsed.title || new URL(url).hostname, parsed.site, folder, dl.res.headers.get('etag'), dl.res.headers.get('last-modified'), now, now).run();
+      const r = await D.prepare('INSERT INTO feeds (url, title, site_url, folder_id, etag, last_modified, last_fetched, last_ok, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .bind(url, parsed.title || new URL(url).hostname, parsed.site, folder, dl.res.headers.get('etag'), dl.res.headers.get('last-modified'), now, now, now).run();
       const feed = { id: r.meta.last_row_id, url, title: parsed.title || new URL(url).hostname, site_url: parsed.site, folder_id: folder, error: null, fail_count: 0 };
       await storeItems(D, feed, parsed, now);
       return json({ ...feed, unread: (await D.prepare('SELECT COUNT(*) AS n FROM articles WHERE feed_id = ? AND read = 0 AND hidden_by IS NULL').bind(feed.id).first()).n }, 201);
@@ -185,7 +213,11 @@ async function feedsApi(req, D, route, env) {
   const id = Number(m[1]);
   if (req.method === 'PATCH') {
     const b = await jsonBody(req);
-    if (!(await D.prepare('SELECT 1 FROM feeds WHERE id = ?').bind(id).first())) throw new HttpError(404, 'not found');
+    const cur = await D.prepare('SELECT * FROM feeds WHERE id = ?').bind(id).first();
+    if (!cur) throw new HttpError(404, 'not found');
+    if ('title' in b) name(b.title, 'title');
+    if ('folder_id' in b && b.folder_id !== null && !(await D.prepare('SELECT 1 FROM folders WHERE id = ?').bind(Number(b.folder_id)).first())) throw new HttpError(400, 'unknown folder');
+    if ('url' in b) await changeAddress(D, cur, b.url);
     if ('title' in b) await D.prepare('UPDATE feeds SET title = ? WHERE id = ?').bind(name(b.title, 'title'), id).run();
     if ('folder_id' in b) {
       if (b.folder_id !== null && !(await D.prepare('SELECT 1 FROM folders WHERE id = ?').bind(Number(b.folder_id)).first())) throw new HttpError(400, 'unknown folder');
@@ -447,7 +479,7 @@ export default {
       if (res.status >= 500 && res.status !== 503) log('error', 'server error response', route, res.status);
     } catch (e) {
       if (e instanceof HttpError) { // expected: a rejected request
-        log('warn', e.message, route, e.status);
+        log('warn', e.logMessage || e.message, route, e.status);
         res = json({ error: e.message }, e.status);
       } else {
       log('error', String((e && e.message) || e), route, 500, { stack: e && e.stack });

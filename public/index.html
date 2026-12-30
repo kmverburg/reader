@@ -55,6 +55,13 @@
   .tabs button[aria-pressed="true"] { background: var(--acc); border-color: var(--acc); color: var(--bg); }
   #err { margin: 0; padding: 0 .6rem; color: var(--err); min-height: 0; }
   #err:not(:empty) { padding: .4rem .6rem; }
+  #feedFail { margin: 0; padding: .6rem; border-bottom: 1px solid var(--line); background: var(--sel); }
+  #feedFail p { margin: 0 0 .3rem; }
+  #feedFail .tech, #feedFail .when { color: var(--mut); font-size: .82rem; }
+  #feedFail .acts { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; }
+  .addr { display: flex; gap: .4rem; }
+  .addr input { flex: 1; }
+  #feedSite { display: inline-block; margin-top: .3rem; font-size: .9rem; }
   #items { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; }
   #items li { border-bottom: 1px solid var(--line); }
   #items li > button { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; padding: .6rem .8rem; }
@@ -129,6 +136,7 @@
       <button id="markAll">Mark all read</button>
     </div>
     <p id="err" role="alert"></p>
+    <div id="feedFail" role="status" hidden></div>
     <ul id="items"></ul>
   </section>
   <article id="reader" aria-label="Article">
@@ -157,8 +165,11 @@
   <h3>Feed</h3>
   <label for="feedTitle">Name</label><input id="feedTitle" required maxlength="100">
   <label for="feedFolder">Folder</label><select id="feedFolder"></select>
-  <p class="msg" id="feedMsg"></p>
-  <div class="row"><button type="submit" class="primary">Save</button><button type="button" data-close>Cancel</button><span class="sp"></span><button type="button" id="feedDel" class="danger">Remove feed</button></div>
+  <label for="feedUrl">Address</label>
+  <div class="addr"><input id="feedUrl" type="text" autocomplete="off" spellcheck="false" maxlength="2000"><button type="button" id="feedCopy">Copy</button></div>
+  <a id="feedSite" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the website</a>
+  <p class="msg" id="feedMsg"></p><ul id="feedChoices"></ul>
+  <div class="row"><button type="submit" class="primary" id="feedGo">Save</button><button type="button" data-close>Cancel</button><span class="sp"></span><button type="button" id="feedDel" class="danger">Remove feed</button></div>
 </form></dialog>
 
 <dialog id="dFolder"><form method="dialog" id="fFolder">

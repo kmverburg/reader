@@ -161,28 +161,41 @@ export async function download(url, { headers = {}, max = MAX_FEED_BYTES } = {})
   } catch (e) { throw new FeedError(e && e.name === 'TimeoutError' ? 'timed out' : 'could not connect'); }
   if (res.status === 304) return { url: res.url || url, text: null, res };
   if (!res.ok) { res.body && res.body.cancel().catch(() => {}); throw new FeedError('HTTP ' + res.status); }
-  if (Number(res.headers.get('content-length')) > max) { res.body && res.body.cancel().catch(() => {}); throw new FeedError('too large'); }
   let charset = 'utf-8';
   const cs = (res.headers.get('content-type') || '').match(/charset=["']?([\w-]+)/i);
   if (cs) { try { new TextDecoder(cs[1]); charset = cs[1]; } catch {} }
   const dec = new TextDecoder(charset);
-  let out = '', size = 0;
+  // A download is read up to `max` bytes, and stops sooner once there are enough articles (little processor time).
+  // What is cut off is dropped by the parser (only complete items count); see usable() for when that is acceptable.
+  let out = '', size = 0, items = 0, cutOff = false;
   try {
     const rd = res.body.getReader();
     for (;;) {
       const { done, value } = await rd.read();
       if (done) break;
       size += value.length;
-      if (size > max) { rd.cancel().catch(() => {}); throw new FeedError('too large'); }
-      out += dec.decode(value, { stream: true });
+      const part = dec.decode(value, { stream: true });
+      out += part;
+      if (size > max) { cutOff = true; rd.cancel().catch(() => {}); break; }
+      items += (part.match(/<\/(?:item|entry)\s*>/gi) || []).length;
+      if (items >= MAX_PER_FEED && /^\s*<(?:\?xml|rss|feed|rdf:RDF)/i.test(out.slice(0, 300))) { cutOff = true; rd.cancel().catch(() => {}); break; }
     }
-    out += dec.decode();
+    if (!cutOff) out += dec.decode();
   } catch (e) {
     if (e instanceof FeedError) throw e;
     throw new FeedError(e && e.name === 'TimeoutError' ? 'timed out' : 'download failed');
   }
+  if (cutOff && size > max && !usable(out)) throw new FeedError('too large');
   return { url: res.url || url, text: out, res };
 }
+
+// A download that hit the size limit is only used if its start is a feed with complete articles (RSS, Atom) or a web
+// page (for finding the feeds it announces). A JSON Feed that is cut off can't be parsed, so it stays "too large".
+const usable = (t) => {
+  const top = t.replace(/^\uFEFF/, '').trimStart().slice(0, 4000);
+  if (/<(rss|feed|rdf:RDF)[\s>]/i.test(top)) return /<\/(item|entry)\s*>/i.test(t);
+  return /<html[\s>]|<!doctype html/i.test(top.slice(0, 1500));
+};
 
 // Finds the feeds for an address: the address itself if it is a feed, else the feeds the page announces,
 // else a few usual paths. Returns [{url, title}].

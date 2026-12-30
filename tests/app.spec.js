@@ -1,4 +1,4 @@
-const { test, expect, waitLog, rss, atom, BASE } = require('./helpers');
+const { test, expect, waitLog, rss, atom, BASE, H } = require('./helpers');
 
 const feedRow = (page, name) => page.locator('#tree button.feed', { hasText: name });
 
@@ -292,4 +292,55 @@ test('swipe an article: right toggles read, left stars', async ({ page, api, sit
   await swipe(120);
   await expect(page.locator('#items li.read')).toHaveCount(1);
   expect((await api.articles('filter=all'))[0]).toMatchObject({ read: 1, starred: 1 });
+});
+
+test('failing feed: plain explanation, change address, try again, remove', async ({ page, api, site, request }) => {
+  site.set('/f', rss('Flaky', [{ id: '1', title: 'One' }]));
+  site.set('/good', rss('Good', [{ id: 'g', title: 'Fresh one' }]));
+  site.set('/multi', `<html><head><link rel="alternate" type="application/rss+xml" title="Blog" href="/good"></head></html>`, { type: 'text/html' });
+  const f = await api.addFeed(site.url('/f'));
+  site.set('/f', 'gone', { status: 404 });
+  await request.post('/api/refresh', { headers: H, data: {} });
+  await page.goto('/');
+  await feedRow(page, 'Flaky').click();
+  const box = page.locator('#feedFail');
+  await expect(box).toContainText('does not exist any more');
+  await expect(box).toContainText('Failing since');
+  await expect(box).toContainText('last worked');
+  await expect(box.locator('.tech')).toContainText('HTTP 404');
+  await expect(box.getByRole('button')).toHaveText(['Change address', 'Try again', 'Remove feed']);
+  await box.getByRole('button', { name: 'Try again' }).click();
+  await expect(box.locator('.tech')).toContainText('(2 times)');
+  // settings show the address
+  await page.locator('#more').click();
+  await expect(page.locator('#feedUrl')).toHaveValue(site.url('/f'));
+  await expect(page.locator('#feedSite')).toHaveAttribute('href', BASE + '/');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  // a failing new address keeps the old one
+  await box.getByRole('button', { name: 'Change address' }).click();
+  await expect(page.locator('#feedUrl')).toBeFocused();
+  await page.locator('#feedUrl').fill(site.url('/nothing'));
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('#feedMsg')).toContainText('HTTP 404');
+  expect((await api.feeds()).feeds[0].url).toBe(site.url('/f'));
+  // a website address works
+  await page.locator('#feedUrl').fill(site.url('/multi'));
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('#feedFail')).toBeHidden();
+  expect((await api.feeds()).feeds[0]).toMatchObject({ url: site.url('/good'), title: 'Flaky', error: null });
+  await expect(page.locator('#items')).toContainText('Fresh one');
+  expect(f.id).toBe((await api.feeds()).feeds[0].id);
+});
+
+test('failing feed texts: Reddit, refused, not a feed', async ({ page, api, site, request }) => {
+  site.set('/a', rss('Refused', [{ id: '1', title: 'One' }]));
+  const a = await api.addFeed(site.url('/a'));
+  site.set('/a', 'no', { status: 403 });
+  await request.post('/api/refresh', { headers: H, data: {} });
+  await page.goto('/');
+  await feedRow(page, 'Refused').click();
+  await expect(page.locator('#feedFail')).toContainText('refuses Reader');
+  site.set('/a', '<html>hi</html>', { type: 'text/html' });
+  await page.locator('#feedFail').getByRole('button', { name: 'Try again' }).click();
+  await expect(page.locator('#feedFail')).toContainText('not a feed');
 });
