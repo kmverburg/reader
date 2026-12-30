@@ -15,7 +15,7 @@ addEventListener('unhandledrejection', (ev) => report(ev.reason));
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; }; // text goes in via textContent
-const S = { feeds: [], folders: [], view: { type: 'all' }, tab: 'unread', q: '', articles: [], next: null, cur: null, seq: 0, prefetched: new Set() };
+const S = { feeds: [], folders: [], view: { type: 'all' }, tab: 'unread', q: '', articles: [], rules: [], next: null, cur: null, seq: 0, prefetched: new Set() };
 
 class ApiError extends Error {}
 async function api(path, opts = {}) {
@@ -142,10 +142,11 @@ function renderList() {
       el('div', { className: 'm', textContent: (f ? f.title + ' · ' : '') + ago(a.published) }),
       el('div', { className: 'x', textContent: a.excerpt || '' }));
     if (a.starred) b.firstChild.prepend(el('span', { className: 'star', textContent: '★ ' }));
+    if (a.hidden_by) b.insertBefore(el('div', { className: 'why', textContent: 'Hidden by: ' + (ruleById(a.hidden_by) ? ruleText(ruleById(a.hidden_by)) : 'a rule that was removed') }), b.lastChild);
     b.onclick = () => { if (!swiped) open(a.id); };
     ul.append(el('li', { className: (a.read ? 'read' : '') + (S.cur && S.cur.id === a.id ? ' sel' : ''), id: 'a' + a.id }, b));
   }
-  if (!S.articles.length) ul.append(el('li', { className: 'empty', textContent: S.q ? 'Nothing found.' : S.tab === 'unread' ? 'No unread articles.' : S.tab === 'starred' ? 'No starred articles.' : 'No articles.' }));
+  if (!S.articles.length) ul.append(el('li', { className: 'empty', textContent: S.q ? 'Nothing found.' : S.tab === 'unread' ? 'No unread articles.' : S.tab === 'starred' ? 'No starred articles.' : S.tab === 'hidden' ? 'No hidden articles.' : 'No articles.' }));
   if (S.next) { const m = el('button', { id: 'moreBtn', textContent: 'Load more' }); m.onclick = () => loadList(false); ul.append(el('li', {}, m)); }
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === S.tab)));
 }
@@ -207,7 +208,7 @@ async function setFlags(a, flags) {
     const row = S.articles.find((x) => x.id === a.id);
     if (row) Object.assign(row, { read: a.read, starred: a.starred });
     const f = feedOf(a.feed_id);
-    if (f && was !== a.read) { f.unread = Math.max(0, f.unread + (a.read ? -1 : 1)); renderTree(); }
+    if (f && !a.hidden_by && was !== a.read) { f.unread = Math.max(0, f.unread + (a.read ? -1 : 1)); renderTree(); }
     renderList(); if (S.cur && S.cur.id === a.id) renderArticle();
   } catch (e) { fail(e); }
 }
@@ -216,6 +217,92 @@ $('unread').onclick = () => S.cur && setFlags(S.cur, { read: !S.cur.read });
 const closeReader = () => { document.body.dataset.pane = 'list'; };
 $('back').onclick = () => (history.state && history.state.read ? history.back() : closeReader());
 addEventListener('popstate', closeReader);
+
+// ---- Filter rules
+const ruleById = (id) => S.rules.find((r) => r.id === id);
+const placeName = (r) => r.scope === 'all' ? 'all feeds' : r.scope === 'folder' ? 'folder ' + ((S.folders.find((f) => f.id === r.scope_id) || {}).name || '?') : 'feed ' + ((feedOf(r.scope_id) || {}).title || '?');
+const ACTION_TEXT = { hide: 'Hide', read: 'Mark as read', star: 'Star', only: 'Show only' };
+const ruleText = (r) => `${ACTION_TEXT[r.action]} in ${placeName(r)} if ${r.field} ${r.cond === 'contains' ? 'contains' : "doesn't contain"} ${r.words.map((w) => '"' + w + '"').join(' or ')}${r.whole_word ? ' (whole word)' : ''}`;
+async function loadRules() { S.rules = (await api('/api/rules')).rules; }
+// The server checks the stored articles in batches; this repeats until none are left.
+async function applyRules(rule_id) {
+  for (let after = 0, i = 0; i < 10000; i++) {
+    const d = await api('/api/rules/apply', { method: 'POST', body: { after, ...(rule_id ? { rule_id } : {}) } });
+    if (!d.next) break; after = d.next;
+  }
+  await loadFeeds(); await loadList(true);
+}
+function renderRules() {
+  const ul = $('ruleList'); ul.textContent = '';
+  for (const r of S.rules) {
+    const on = el('input', { type: 'checkbox', checked: r.enabled, title: 'Rule is on' }); on.setAttribute('aria-label', 'Rule is on');
+    on.onchange = async () => { try { await api('/api/rules/' + r.id, { method: 'PATCH', body: { enabled: on.checked } }); await loadRules(); renderRules(); await applyRules(r.id); } catch (e) { fail(e); } };
+    const t = el('button', { type: 'button', className: 'rt', textContent: ruleText(r) }); t.onclick = () => openRule(r);
+    ul.append(el('li', { className: 'rl' + (r.enabled ? '' : ' off') }, on, t));
+  }
+  if (!S.rules.length) ul.append(el('li', { className: 'msg', textContent: 'No rules yet.' }));
+}
+async function openRules() {
+  document.body.classList.remove('nav');
+  try { await loadRules(); } catch (e) { return fail(e); }
+  renderRules(); $('dRules').showModal();
+}
+$('rulesBtn').onclick = openRules;
+let editRule = null, pv = 0, pvt;
+function openRule(r, draft) {
+  editRule = r || null;
+  $('ruleHead').textContent = r ? 'Rule' : 'New rule'; $('ruleMsg').textContent = '';
+  const sel = $('ruleScope'); sel.textContent = '';
+  sel.append(el('option', { value: 'all', textContent: 'All feeds' }));
+  for (const f of S.folders) sel.append(el('option', { value: 'folder:' + f.id, textContent: 'Folder: ' + f.name }));
+  for (const f of S.feeds) sel.append(el('option', { value: 'feed:' + f.id, textContent: 'Feed: ' + (f.title || f.url) }));
+  const v = r || draft || {};
+  sel.value = (v.scope || 'all') === 'all' ? 'all' : v.scope + ':' + v.scope_id;
+  $('ruleField').value = v.field || 'title'; $('ruleCond').value = v.cond || 'contains'; $('ruleWords').value = (v.words || []).join(', ');
+  $('ruleWhole').checked = !!v.whole_word; $('ruleAction').value = v.action || 'hide'; $('ruleOn').checked = v.enabled !== false;
+  $('ruleDel').hidden = !r; $('dRule').showModal(); previewRule();
+}
+const ruleForm = () => {
+  const [scope, id] = $('ruleScope').value.split(':');
+  return { scope, scope_id: id ? Number(id) : null, field: $('ruleField').value, cond: $('ruleCond').value, words: $('ruleWords').value.split(',').map((w) => w.trim()).filter(Boolean),
+    whole_word: $('ruleWhole').checked, action: $('ruleAction').value, enabled: $('ruleOn').checked };
+};
+// The preview shows which recent articles the rule would catch; it updates while the form changes.
+function previewRule() {
+  clearTimeout(pvt); const my = ++pv, msg = $('rulePreview'), ul = $('rulePreviewList'); ul.textContent = '';
+  const f = ruleForm();
+  if (!f.words.length) { msg.textContent = 'Type a word to see which recent articles it would catch.'; return; }
+  msg.textContent = 'Checking recent articles…';
+  pvt = setTimeout(async () => {
+    try {
+      const d = await api('/api/rules/preview', { method: 'POST', body: f });
+      if (my !== pv) return;
+      msg.textContent = `Would catch ${d.count} of the ${d.checked} most recent articles here${d.count > 10 ? ' (first 10 shown)' : ''}.`;
+      for (const a of d.articles) ul.append(el('li', { textContent: a.title }));
+    } catch (e) { if (my === pv) msg.textContent = e.message; }
+  }, 250);
+}
+for (const id of ['ruleScope', 'ruleField', 'ruleCond', 'ruleWhole', 'ruleAction']) $(id).onchange = previewRule;
+$('ruleWords').oninput = previewRule;
+$('ruleNew').onclick = () => openRule(null);
+$('fRule').onsubmit = async (ev) => {
+  ev.preventDefault();
+  try {
+    const f = ruleForm();
+    const r = editRule ? await api('/api/rules/' + editRule.id, { method: 'PATCH', body: f }) : await api('/api/rules', { method: 'POST', body: f });
+    $('dRule').close(); await loadRules(); renderRules(); if (!$('dRules').open) $('dRules').showModal();
+    await applyRules(r.id);
+  } catch (e) { $('ruleMsg').textContent = e.message; }
+};
+$('ruleDel').onclick = async () => {
+  if (!confirm('Remove this rule? What it hid comes back.')) return;
+  try { await api('/api/rules/' + editRule.id, { method: 'DELETE' }); $('dRule').close(); await loadRules(); renderRules(); await applyRules(); } catch (e) { fail(e); }
+};
+$('filterLike').onclick = async () => {
+  const a = S.cur; if (!a) return;
+  try { await loadRules(); } catch (e) { return fail(e); }
+  openRule(null, { scope: 'feed', scope_id: a.feed_id, field: 'title', cond: 'contains', words: [a.title], action: 'hide' });
+};
 
 // ---- Toolbar
 document.querySelectorAll('.tabs button').forEach((b) => { b.onclick = () => { S.tab = b.dataset.tab; loadList(true); }; });
@@ -247,7 +334,7 @@ $('refresh').onclick = refresh;
 
 // ---- Dialogs
 document.querySelectorAll('dialog [data-close]').forEach((b) => { b.onclick = () => b.closest('dialog').close(); });
-document.querySelectorAll('dialog form').forEach((f) => { f.onsubmit = (ev) => ev.preventDefault(); });
+document.querySelectorAll('dialog form').forEach((f) => { f.onsubmit ||= (ev) => ev.preventDefault(); });
 const folderOptions = (sel, current) => {
   sel.textContent = ''; sel.append(el('option', { value: '', textContent: 'No folder' }));
   for (const f of S.folders) sel.append(el('option', { value: f.id, textContent: f.name }));
@@ -312,12 +399,13 @@ $('fFeed').onsubmit = async (ev) => {
   ev.preventDefault();
   try {
     await api('/api/feeds/' + S.view.id, { method: 'PATCH', body: { title: $('feedTitle').value, folder_id: folderVal($('feedFolder')) } });
-    $('dFeed').close(); await loadFeeds();
+    const moved = feedOf(S.view.id).folder_id !== folderVal($('feedFolder')) && S.rules.length;
+    $('dFeed').close(); await loadFeeds(); if (moved) await applyRules();
   } catch (e) { $('feedMsg').className = 'msg bad'; $('feedMsg').textContent = e.message; }
 };
 $('feedDel').onclick = async () => {
   if (!confirm('Remove this feed and its articles?')) return;
-  try { await api('/api/feeds/' + S.view.id, { method: 'DELETE' }); $('dFeed').close(); S.view = { type: 'all' }; await loadFeeds(); await loadList(true); } catch (e) { fail(e); }
+  try { await api('/api/feeds/' + S.view.id, { method: 'DELETE' }); $('dFeed').close(); S.view = { type: 'all' }; await loadFeeds(); await loadList(true); await loadRules(); } catch (e) { fail(e); }
 };
 
 let editFolder = null;
@@ -337,7 +425,7 @@ $('fFolder').onsubmit = async (ev) => {
 };
 $('folderDel').onclick = async () => {
   if (!confirm('Remove this folder? Its feeds stay, without a folder.')) return;
-  try { await api('/api/folders/' + editFolder.id, { method: 'DELETE' }); $('dFolder').close(); S.view = { type: 'all' }; await loadFeeds(); await loadList(true); } catch (e) { fail(e); }
+  try { await api('/api/folders/' + editFolder.id, { method: 'DELETE' }); $('dFolder').close(); S.view = { type: 'all' }; await loadFeeds(); await loadList(true); await loadRules(); } catch (e) { fail(e); }
 };
 
 $('opmlBtn').onclick = () => { document.body.classList.remove('nav'); $('opmlMsg').textContent = ''; $('opmlFile').value = ''; $('dOpml').showModal(); };
@@ -402,7 +490,7 @@ async function init() {
   try {
     const me = await api('/api/me');
     $('who').textContent = me.email ? 'Signed in as ' + me.email : '';
-    await loadFeeds(); await loadList(true);
+    await loadFeeds(); await loadList(true); await loadRules();
   } catch (e) { fail(e); }
   takeShare();
 }

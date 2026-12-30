@@ -32,7 +32,7 @@ function startSite() {
     url: (p) => BASE + p, hits, set: (p, body, opts = {}) => routes.set(p, { body, opts }), clear: () => { routes.clear(); hits.length = 0; }, close: () => server.close(),
   })));
 }
-const rssItem = (i) => `<item><title>${i.title}</title><link>${i.link || BASE + '/post/' + i.id}</link><guid>${i.id}</guid><pubDate>${new Date(i.date || Date.now() - (i.age || 0) * 3600000).toUTCString()}</pubDate><description><![CDATA[${i.html || '<p>Text of ' + i.title + '</p>'}]]></description></item>`;
+const rssItem = (i) => `<item><title>${i.title}</title><link>${i.link || BASE + '/post/' + i.id}</link><guid>${i.id}</guid><pubDate>${new Date(i.date || Date.now() - (i.age || 0) * 3600000).toUTCString()}</pubDate>${(i.cats || []).map((c) => `<category>${c}</category>`).join('')}${i.author ? `<author>${i.author}</author>` : ''}<description><![CDATA[${i.html || '<p>Text of ' + i.title + '</p>'}]]></description></item>`;
 const rss = (title, items) => `<?xml version="1.0"?><rss version="2.0"><channel><title>${title}</title><link>${BASE}/</link>${items.map(rssItem).join('')}</channel></rss>`;
 const atom = (title, items) => `<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>${title}</title><link href="${BASE}/" rel="alternate"/>${items.map((i) => `<entry><title>${i.title}</title><id>${i.id}</id><link rel="alternate" href="${BASE}/post/${i.id}"/><published>${new Date(Date.now() - (i.age || 0) * 3600000).toISOString()}</published><author><name>Ann</name></author><content type="html">${(i.html || '<p>Text of ' + i.title + '</p>').replace(/&/g, '&amp;').replace(/</g, '&lt;')}</content></entry>`).join('')}</feed>`;
 const jsonfeed = (title, items) => JSON.stringify({ version: 'https://jsonfeed.org/version/1.1', title, home_page_url: BASE + '/', items: items.map((i) => ({ id: i.id, url: BASE + '/post/' + i.id, title: i.title, content_html: i.html || '<p>Text of ' + i.title + '</p>', date_published: new Date(Date.now() - (i.age || 0) * 3600000).toISOString() })) });
@@ -43,6 +43,7 @@ const test = base.extend({
   api: async ({ request, site }, use) => {
     site.clear();
     const { feeds, folders } = await (await request.get('/api/feeds', { headers: H })).json();
+    for (const r of (await (await request.get('/api/rules', { headers: H })).json()).rules) await request.delete('/api/rules/' + r.id, { headers: H });
     for (const f of feeds) await request.delete('/api/feeds/' + f.id, { headers: H });
     for (const f of folders) await request.delete('/api/folders/' + f.id, { headers: H });
     const j = async (r) => r.json();
@@ -53,6 +54,8 @@ const test = base.extend({
       article: async (id) => j(await request.get('/api/articles/' + id, { headers: H })),
       patch: (path, data) => request.patch(path, { headers: H, data }),
       post: (path, data) => request.post(path, { headers: H, data }),
+      get: async (path) => j(await request.get(path, { headers: H })),
+      del: (path) => request.delete(path, { headers: H }),
     });
   },
   page: async ({ page }, use) => {

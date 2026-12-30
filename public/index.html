@@ -87,6 +87,13 @@
   dialog .row { display: flex; gap: .5rem; margin-top: 1rem; flex-wrap: wrap; }
   dialog .row .sp { flex: 1; }
   dialog .msg { min-height: 1.4rem; margin: .5rem 0 0; font-size: .9rem; }
+  dialog label.chk { display: flex; gap: .4rem; align-items: center; }
+  dialog label.chk input { width: auto; }
+  dialog .rl { display: flex; gap: .4rem; align-items: center; margin-bottom: .3rem; }
+  dialog .rl button.rt { flex: 1; text-align: left; white-space: normal; }
+  dialog .rl input { width: auto; flex: none; }
+  dialog .rl.off button.rt { color: var(--mut); }
+  #items .why { color: var(--acc); font-size: .82rem; }
   dialog ol { padding-left: 1.2rem; }
   dialog ul { list-style: none; padding: 0; margin: .5rem 0 0; }
   dialog li button { width: 100%; text-align: left; margin-bottom: .3rem; }
@@ -104,7 +111,7 @@
   <aside id="nav" aria-label="Feeds">
     <div class="navhead"><strong>reader</strong><button id="addFolder" title="New folder">+ Folder</button><button id="addBtn" class="primary">+ Feed</button></div>
     <nav id="tree"></nav>
-    <div class="navfoot"><button id="opmlBtn">Import / export</button><button id="extBtn">Brave extension</button><span id="who"></span></div>
+    <div class="navfoot"><button id="rulesBtn">Filter rules</button><button id="opmlBtn">Import / export</button><button id="extBtn">Brave extension</button><span id="who"></span></div>
   </aside>
   <div id="scrim"></div>
   <section id="list" aria-label="Articles">
@@ -117,7 +124,7 @@
     <div class="tools">
       <input id="q" type="search" aria-label="Search" placeholder="Search titles and text" maxlength="100">
       <div class="tabs" role="group" aria-label="Show">
-        <button data-tab="unread" aria-pressed="true">Unread</button><button data-tab="all" aria-pressed="false">All</button><button data-tab="starred" aria-pressed="false">Starred</button>
+        <button data-tab="unread" aria-pressed="true">Unread</button><button data-tab="all" aria-pressed="false">All</button><button data-tab="starred" aria-pressed="false">Starred</button><button data-tab="hidden" aria-pressed="false">Hidden</button>
       </div>
       <button id="markAll">Mark all read</button>
     </div>
@@ -130,6 +137,7 @@
       <span class="sp"></span>
       <button id="star" aria-pressed="false">&#9734; Star</button>
       <button id="unread">Mark unread</button>
+      <button id="filterLike">Filter articles like this</button>
       <a id="orig" class="btn primary" href="#" target="_blank" rel="noopener noreferrer">Open original</a>
     </header>
     <div id="doc" class="none"><p>Select an article</p></div>
@@ -158,6 +166,27 @@
   <label for="folderName">Name</label><input id="folderName" required maxlength="100">
   <p class="msg bad" id="folderMsg"></p>
   <div class="row"><button type="submit" class="primary">Save</button><button type="button" data-close>Cancel</button><span class="sp"></span><button type="button" id="folderDel" class="danger">Remove folder</button></div>
+</form></dialog>
+
+<dialog id="dRules"><form method="dialog">
+  <h3>Filter rules</h3>
+  <p class="msg">Rules apply to new articles and to the ones already stored. If rules disagree, star wins over hide.</p>
+  <ul id="ruleList"></ul>
+  <div class="row"><button type="button" id="ruleNew" class="primary">New rule</button><span class="sp"></span><button type="button" data-close>Close</button></div>
+</form></dialog>
+
+<dialog id="dRule"><form method="dialog" id="fRule">
+  <h3 id="ruleHead">New rule</h3>
+  <label for="ruleScope">Place</label><select id="ruleScope"></select>
+  <label for="ruleField">Field</label><select id="ruleField"><option value="title">Title</option><option value="text">Text</option><option value="author">Author</option><option value="category">Category</option></select>
+  <label for="ruleCond">Condition</label><select id="ruleCond"><option value="contains">Contains</option><option value="not_contains">Doesn't contain</option></select>
+  <label for="ruleWords">Words (separated by commas)</label><input id="ruleWords" autocomplete="off" maxlength="500">
+  <label class="chk"><input type="checkbox" id="ruleWhole"> Whole word only</label>
+  <label for="ruleAction">Action</label><select id="ruleAction"><option value="hide">Hide</option><option value="read">Mark as read</option><option value="star">Star</option><option value="only">Show only (hide everything here that doesn't match)</option></select>
+  <label class="chk"><input type="checkbox" id="ruleOn" checked> Rule is on</label>
+  <p class="msg" id="rulePreview" role="status"></p><ul id="rulePreviewList"></ul>
+  <p class="msg bad" id="ruleMsg"></p>
+  <div class="row"><button type="submit" class="primary">Save</button><button type="button" data-close>Cancel</button><span class="sp"></span><button type="button" id="ruleDel" class="danger">Remove rule</button></div>
 </form></dialog>
 
 <dialog id="dOpml"><form method="dialog">
