@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Reader</title>
+<style>
+  :root { color-scheme: light dark; --line: #e2e2e2; --mut: #666; --acc: #c04a00; --err: #b00020; }
+  @media (prefers-color-scheme: dark) { :root { --line: #2c2c2c; --mut: #9a9a9a; --acc: #ff9f5a; --err: #ff8a80; } }
+  body { width: 22rem; margin: 0; font: 14px/1.4 system-ui, sans-serif; }
+  header, footer, #follow { display: flex; gap: .4rem; align-items: center; padding: .5rem .6rem; }
+  header { border-bottom: 1px solid var(--line); }
+  header strong { flex: 1; }
+  footer { border-top: 1px solid var(--line); }
+  #follow { flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+  #follow span { flex: 1 1 100%; color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #follow select { flex: 1; min-width: 0; }
+  button, select, .btn { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: .4rem; padding: .25rem .6rem; cursor: pointer; text-decoration: none; }
+  button.primary { background: var(--acc); border-color: var(--acc); color: #fff; }
+  a { color: var(--acc); }
+  ul { list-style: none; margin: 0; padding: 0; max-height: 22rem; overflow: auto; }
+  li button { display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: .5rem .6rem; }
+  li button:hover { background: #8883; }
+  .t { font-weight: 600; }
+  .m { color: var(--mut); font-size: 12px; }
+  .msg { margin: 0; padding: .6rem; color: var(--mut); }
+  .msg.bad { color: var(--err); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header><strong id="count">Reader</strong><a id="open" class="btn" href="#">Open Reader</a></header>
+<p id="msg" class="msg" role="status"></p>
+<p id="update" class="msg" hidden>A newer version of the extension is available. <a id="updateLink" href="#">Get it in Reader</a>.</p>
+<div id="follow" hidden><span id="followUrl"></span><select id="folder" aria-label="Folder"></select><button id="followBtn" class="primary">Follow this site</button></div>
+<ul id="items"></ul>
+<footer id="foot" hidden><button id="markAll">Mark all as read</button></footer>
+<script type="module" src="popup.js"></script>
+</body>
+</html>
