@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "test": "playwright test",
-    "check": "node --check src/worker.js && node --check public/app.js && node --check public/sw.js && node --check src/access.js && node --check src/feeds.js && node --check src/opml.js && node --check src/rules.js && node --check scripts/access-settings.js",
+    "check": "node --check src/worker.js && node --check public/app.js && node --check public/sw.js && node --check src/access.js && node --check src/feeds.js && node --check src/opml.js && node --check src/rules.js && node --check scripts/access-settings.js && for f in extension/*.js; do node --input-type=module --check < $f || exit 1; done",
     "dev": "node scripts/dev.js"
   },
   "devDependencies": {

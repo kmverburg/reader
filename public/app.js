@@ -81,6 +81,7 @@ function renderTree() {
     return row('feed', f.title || f.url, f.unread, { type: 'feed', id: f.id }, bad);
   };
   const total = S.feeds.reduce((n, f) => n + f.unread, 0);
+  if (navigator.setAppBadge) (total ? navigator.setAppBadge(total) : navigator.clearAppBadge()).catch(() => {});
   tree.append(row('', 'All articles', total, { type: 'all' }));
   for (const fo of S.folders) {
     const fs = S.feeds.filter((f) => f.folder_id === fo.id);
@@ -142,13 +143,36 @@ function renderList() {
       el('div', { className: 'x', textContent: a.excerpt || '' }));
     if (a.starred) b.firstChild.prepend(el('span', { className: 'star', textContent: '★ ' }));
     if (a.hidden_by) b.insertBefore(el('div', { className: 'why', textContent: 'Hidden by: ' + (ruleById(a.hidden_by) ? ruleText(ruleById(a.hidden_by)) : 'a rule that was removed') }), b.lastChild);
-    b.onclick = () => open(a.id);
+    b.onclick = () => { if (!swiped) open(a.id); };
     ul.append(el('li', { className: (a.read ? 'read' : '') + (S.cur && S.cur.id === a.id ? ' sel' : ''), id: 'a' + a.id }, b));
   }
   if (!S.articles.length) ul.append(el('li', { className: 'empty', textContent: S.q ? 'Nothing found.' : S.tab === 'unread' ? 'No unread articles.' : S.tab === 'starred' ? 'No starred articles.' : S.tab === 'hidden' ? 'No hidden articles.' : 'No articles.' }));
   if (S.next) { const m = el('button', { id: 'moreBtn', textContent: 'Load more' }); m.onclick = () => loadList(false); ul.append(el('li', {}, m)); }
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === S.tab)));
 }
+
+// Swipe a row: right marks it read (or unread), left stars it (or removes the star).
+let sw = null, swiped = false;
+const ul = $('items');
+ul.addEventListener('touchstart', (e) => {
+  const li = e.target.closest('li[id^="a"]'); if (!li || e.touches.length !== 1) { sw = null; return; }
+  sw = { li, x: e.touches[0].clientX, y: e.touches[0].clientY, dx: 0, on: false };
+}, { passive: true });
+ul.addEventListener('touchmove', (e) => {
+  if (!sw) return;
+  const dx = e.touches[0].clientX - sw.x, dy = e.touches[0].clientY - sw.y;
+  if (!sw.on) { if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) { sw = null; return; } if (Math.abs(dx) > 12) sw.on = true; else return; }
+  sw.dx = dx; sw.li.style.transform = 'translateX(' + Math.max(-120, Math.min(120, dx)) + 'px)'; sw.li.style.opacity = '.6';
+}, { passive: true });
+const swipeEnd = () => {
+  if (!sw) return;
+  const { li, dx, on } = sw; sw = null; li.style.transform = li.style.opacity = '';
+  if (!on) return;
+  swiped = true; setTimeout(() => { swiped = false; }, 400);
+  const a = S.articles.find((x) => 'a' + x.id === li.id);
+  if (a && Math.abs(dx) > 70) setFlags(a, dx > 0 ? { read: !a.read } : { starred: !a.starred });
+};
+ul.addEventListener('touchend', swipeEnd); ul.addEventListener('touchcancel', swipeEnd);
 
 // ---- Reading
 async function open(id) {
@@ -318,26 +342,27 @@ const folderOptions = (sel, current) => {
 };
 const folderVal = (sel) => (sel.value ? Number(sel.value) : null);
 
-$('addBtn').onclick = () => {
+$('addBtn').onclick = () => openAdd('');
+function openAdd(url) {
   document.body.classList.remove('nav');
-  $('addUrl').value = ''; $('addMsg').textContent = ''; $('addChoices').textContent = '';
+  $('addUrl').value = url; $('addMsg').textContent = ''; $('addChoices').textContent = '';
   folderOptions($('addFolderSel'), S.view.type === 'folder' ? S.view.id : S.view.type === 'feed' ? (feedOf(S.view.id) || {}).folder_id : null);
-  $('dAdd').showModal();
-};
+  if (!$('dAdd').open) $('dAdd').showModal();
+}
 async function addFeed(url) {
   const f = await api('/api/feeds', { method: 'POST', body: { url, folder_id: folderVal($('addFolderSel')) } });
-  $('dAdd').close();
+  $('dAdd').close(); localStorage.removeItem('pendingShare');
   await loadFeeds(); select({ type: 'feed', id: f.id });
 }
-$('fAdd').onsubmit = async (ev) => {
-  ev.preventDefault();
+$('fAdd').onsubmit = (ev) => { ev.preventDefault(); return discoverFeeds(false); };
+async function discoverFeeds(confirmOne) {
   const msg = $('addMsg'), choices = $('addChoices'); choices.textContent = ''; msg.className = 'msg'; msg.textContent = 'Looking for a feed…'; $('addGo').disabled = true;
   try {
     const { feeds } = await api('/api/feeds/discover', { method: 'POST', body: { url: $('addUrl').value } });
     if (!feeds.length) { msg.className = 'msg bad'; msg.textContent = 'No feed found at this address.'; }
-    else if (feeds.length === 1) { msg.textContent = 'Adding…'; await addFeed(feeds[0].url); }
+    else if (feeds.length === 1 && !confirmOne) { msg.textContent = 'Adding…'; await addFeed(feeds[0].url); }
     else {
-      msg.textContent = 'This site has several feeds. Choose one:';
+      msg.textContent = feeds.length === 1 ? 'Found a feed. Confirm to add it:' : 'This site has several feeds. Choose one:';
       for (const f of feeds) {
         const b = el('button', { type: 'button', textContent: f.title || f.url });
         b.onclick = () => addFeed(f.url).catch((e) => { msg.className = 'msg bad'; msg.textContent = e.message; });
@@ -345,7 +370,22 @@ $('fAdd').onsubmit = async (ev) => {
       }
     }
   } catch (e) { msg.className = 'msg bad'; msg.textContent = e.message; } finally { $('addGo').disabled = false; }
-};
+}
+$('dAdd').addEventListener('close', () => localStorage.removeItem('pendingShare'));
+// Share target (GET /?title=&text=&url=): the address is kept in localStorage until the feed is added or the dialog is closed,
+// so it survives a Cloudflare login redirect or a failed request.
+const sharedUrl = (p) => { for (const k of ['url', 'text', 'title']) { const m = (p.get(k) || '').match(/https?:\/\/[^\s<>"']+/i); if (m) return m[0]; } const t = (p.get('url') || p.get('text') || '').trim(); return /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(t) ? t : ''; };
+function takeShare() {
+  const p = new URLSearchParams(location.search);
+  if (['url', 'text', 'title'].some((k) => p.has(k))) {
+    const u = sharedUrl(p);
+    history.replaceState(null, '', '/');
+    if (u) localStorage.setItem('pendingShare', u);
+    else { say('No web address found in what was shared.'); return; }
+  }
+  const u = localStorage.getItem('pendingShare');
+  if (u) { openAdd(u); discoverFeeds(true); }
+}
 
 $('more').onclick = () => {
   if (S.view.type === 'feed') {
@@ -400,6 +440,51 @@ $('opmlFile').onchange = async () => {
   } catch (e) { msg.className = 'msg bad'; msg.textContent = e.message; }
 };
 
+// ---- Brave extension: the files are served from /extension/ (the folder extension/ in the repo); the zip is made here.
+const EXT_FILES = ['manifest.json', 'config.js', 'common.js', 'background.js', 'popup.html', 'popup.js', 'page.js', 'icon.png'];
+const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = crcTable[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+function zip(files) { // files: [{name, data: Uint8Array}], stored without compression
+  const enc = new TextEncoder(), parts = [], dir = []; let off = 0;
+  for (const f of files) {
+    const n = enc.encode('reader-extension/' + f.name), crc = crc32(f.data);
+    const h = new DataView(new ArrayBuffer(30)); // local header
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x800, true); h.setUint32(14, crc, true);
+    h.setUint32(18, f.data.length, true); h.setUint32(22, f.data.length, true); h.setUint16(26, n.length, true);
+    const c = new DataView(new ArrayBuffer(46)); // central directory entry
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x800, true); c.setUint32(16, crc, true);
+    c.setUint32(20, f.data.length, true); c.setUint32(24, f.data.length, true); c.setUint16(28, n.length, true); c.setUint32(42, off, true);
+    parts.push(h, n, f.data); dir.push(c, n); off += 30 + n.length + f.data.length;
+  }
+  const size = dir.reduce((s, p) => s + (p.byteLength ?? p.length), 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, size, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...dir, e], { type: 'application/zip' });
+}
+const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+async function openExt() {
+  document.body.classList.remove('nav');
+  const msg = $('extVer'); msg.className = 'msg'; msg.textContent = ''; $('dExt').showModal();
+  try {
+    const latest = (await api('/extension/manifest.json')).version, have = document.documentElement.dataset.readerExtension;
+    msg.textContent = !have ? 'Latest version: ' + latest + '. The extension is not installed in this browser.'
+      : newer(latest, have) ? 'A newer version is available: ' + latest + ' (installed: ' + have + '). Download it and reload the extension.'
+      : 'Installed version ' + have + ' is up to date.';
+    if (have && newer(latest, have)) msg.className = 'msg bad';
+  } catch (e) { msg.textContent = e.message; }
+}
+$('extBtn').onclick = openExt;
+$('extDl').onclick = async () => {
+  try {
+    const files = await Promise.all(EXT_FILES.map(async (name) => {
+      const r = await fetch('/extension/' + name); if (!r.ok) throw new ApiError('Could not download ' + name);
+      return { name, data: new Uint8Array(await r.arrayBuffer()) };
+    }));
+    const a = el('a', { href: URL.createObjectURL(zip(files)), download: 'reader-extension.zip' });
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  } catch (e) { $('extVer').className = 'msg bad'; $('extVer').textContent = e.message || 'Download failed'; }
+};
+if (location.hash === '#extension') setTimeout(openExt, 0);
+
 // ---- Start
 async function init() {
   try {
@@ -407,6 +492,7 @@ async function init() {
     $('who').textContent = me.email ? 'Signed in as ' + me.email : '';
     await loadFeeds(); await loadList(true); await loadRules();
   } catch (e) { fail(e); }
+  takeShare();
 }
 let last = Date.now();
 document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - last > 300000) { last = Date.now(); loadFeeds().then(() => loadList(true)).catch(fail); } });
