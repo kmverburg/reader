@@ -81,6 +81,7 @@ function renderTree() {
     return row('feed', f.title || f.url, f.unread, { type: 'feed', id: f.id }, bad);
   };
   const total = S.feeds.reduce((n, f) => n + f.unread, 0);
+  if (navigator.setAppBadge) (total ? navigator.setAppBadge(total) : navigator.clearAppBadge()).catch(() => {});
   tree.append(row('', 'All articles', total, { type: 'all' }));
   for (const fo of S.folders) {
     const fs = S.feeds.filter((f) => f.folder_id === fo.id);
@@ -141,13 +142,36 @@ function renderList() {
       el('div', { className: 'm', textContent: (f ? f.title + ' · ' : '') + ago(a.published) }),
       el('div', { className: 'x', textContent: a.excerpt || '' }));
     if (a.starred) b.firstChild.prepend(el('span', { className: 'star', textContent: '★ ' }));
-    b.onclick = () => open(a.id);
+    b.onclick = () => { if (!swiped) open(a.id); };
     ul.append(el('li', { className: (a.read ? 'read' : '') + (S.cur && S.cur.id === a.id ? ' sel' : ''), id: 'a' + a.id }, b));
   }
   if (!S.articles.length) ul.append(el('li', { className: 'empty', textContent: S.q ? 'Nothing found.' : S.tab === 'unread' ? 'No unread articles.' : S.tab === 'starred' ? 'No starred articles.' : 'No articles.' }));
   if (S.next) { const m = el('button', { id: 'moreBtn', textContent: 'Load more' }); m.onclick = () => loadList(false); ul.append(el('li', {}, m)); }
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === S.tab)));
 }
+
+// Swipe a row: right marks it read (or unread), left stars it (or removes the star).
+let sw = null, swiped = false;
+const ul = $('items');
+ul.addEventListener('touchstart', (e) => {
+  const li = e.target.closest('li[id^="a"]'); if (!li || e.touches.length !== 1) { sw = null; return; }
+  sw = { li, x: e.touches[0].clientX, y: e.touches[0].clientY, dx: 0, on: false };
+}, { passive: true });
+ul.addEventListener('touchmove', (e) => {
+  if (!sw) return;
+  const dx = e.touches[0].clientX - sw.x, dy = e.touches[0].clientY - sw.y;
+  if (!sw.on) { if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) { sw = null; return; } if (Math.abs(dx) > 12) sw.on = true; else return; }
+  sw.dx = dx; sw.li.style.transform = 'translateX(' + Math.max(-120, Math.min(120, dx)) + 'px)'; sw.li.style.opacity = '.6';
+}, { passive: true });
+const swipeEnd = () => {
+  if (!sw) return;
+  const { li, dx, on } = sw; sw = null; li.style.transform = li.style.opacity = '';
+  if (!on) return;
+  swiped = true; setTimeout(() => { swiped = false; }, 400);
+  const a = S.articles.find((x) => 'a' + x.id === li.id);
+  if (a && Math.abs(dx) > 70) setFlags(a, dx > 0 ? { read: !a.read } : { starred: !a.starred });
+};
+ul.addEventListener('touchend', swipeEnd); ul.addEventListener('touchcancel', swipeEnd);
 
 // ---- Reading
 async function open(id) {
@@ -231,26 +255,27 @@ const folderOptions = (sel, current) => {
 };
 const folderVal = (sel) => (sel.value ? Number(sel.value) : null);
 
-$('addBtn').onclick = () => {
+$('addBtn').onclick = () => openAdd('');
+function openAdd(url) {
   document.body.classList.remove('nav');
-  $('addUrl').value = ''; $('addMsg').textContent = ''; $('addChoices').textContent = '';
+  $('addUrl').value = url; $('addMsg').textContent = ''; $('addChoices').textContent = '';
   folderOptions($('addFolderSel'), S.view.type === 'folder' ? S.view.id : S.view.type === 'feed' ? (feedOf(S.view.id) || {}).folder_id : null);
-  $('dAdd').showModal();
-};
+  if (!$('dAdd').open) $('dAdd').showModal();
+}
 async function addFeed(url) {
   const f = await api('/api/feeds', { method: 'POST', body: { url, folder_id: folderVal($('addFolderSel')) } });
-  $('dAdd').close();
+  $('dAdd').close(); localStorage.removeItem('pendingShare');
   await loadFeeds(); select({ type: 'feed', id: f.id });
 }
-$('fAdd').onsubmit = async (ev) => {
-  ev.preventDefault();
+$('fAdd').onsubmit = (ev) => { ev.preventDefault(); return discoverFeeds(false); };
+async function discoverFeeds(confirmOne) {
   const msg = $('addMsg'), choices = $('addChoices'); choices.textContent = ''; msg.className = 'msg'; msg.textContent = 'Looking for a feed…'; $('addGo').disabled = true;
   try {
     const { feeds } = await api('/api/feeds/discover', { method: 'POST', body: { url: $('addUrl').value } });
     if (!feeds.length) { msg.className = 'msg bad'; msg.textContent = 'No feed found at this address.'; }
-    else if (feeds.length === 1) { msg.textContent = 'Adding…'; await addFeed(feeds[0].url); }
+    else if (feeds.length === 1 && !confirmOne) { msg.textContent = 'Adding…'; await addFeed(feeds[0].url); }
     else {
-      msg.textContent = 'This site has several feeds. Choose one:';
+      msg.textContent = feeds.length === 1 ? 'Found a feed. Confirm to add it:' : 'This site has several feeds. Choose one:';
       for (const f of feeds) {
         const b = el('button', { type: 'button', textContent: f.title || f.url });
         b.onclick = () => addFeed(f.url).catch((e) => { msg.className = 'msg bad'; msg.textContent = e.message; });
@@ -258,7 +283,22 @@ $('fAdd').onsubmit = async (ev) => {
       }
     }
   } catch (e) { msg.className = 'msg bad'; msg.textContent = e.message; } finally { $('addGo').disabled = false; }
-};
+}
+$('dAdd').addEventListener('close', () => localStorage.removeItem('pendingShare'));
+// Share target (GET /?title=&text=&url=): the address is kept in localStorage until the feed is added or the dialog is closed,
+// so it survives a Cloudflare login redirect or a failed request.
+const sharedUrl = (p) => { for (const k of ['url', 'text', 'title']) { const m = (p.get(k) || '').match(/https?:\/\/[^\s<>"']+/i); if (m) return m[0]; } const t = (p.get('url') || p.get('text') || '').trim(); return /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(t) ? t : ''; };
+function takeShare() {
+  const p = new URLSearchParams(location.search);
+  if (['url', 'text', 'title'].some((k) => p.has(k))) {
+    const u = sharedUrl(p);
+    history.replaceState(null, '', '/');
+    if (u) localStorage.setItem('pendingShare', u);
+    else { say('No web address found in what was shared.'); return; }
+  }
+  const u = localStorage.getItem('pendingShare');
+  if (u) { openAdd(u); discoverFeeds(true); }
+}
 
 $('more').onclick = () => {
   if (S.view.type === 'feed') {
@@ -364,6 +404,7 @@ async function init() {
     $('who').textContent = me.email ? 'Signed in as ' + me.email : '';
     await loadFeeds(); await loadList(true);
   } catch (e) { fail(e); }
+  takeShare();
 }
 let last = Date.now();
 document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - last > 300000) { last = Date.now(); loadFeeds().then(() => loadList(true)).catch(fail); } });

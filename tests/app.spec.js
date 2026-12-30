@@ -221,3 +221,46 @@ test('reports a browser error to the logs without user data', async ({ page, api
   expect(hit.length).toBe(1);
   expect(hit[0].level).toBe('error');
 });
+
+test('share target: manifest, shared page finds the feed and asks to confirm', async ({ page, api, site }) => {
+  const m = await (await page.request.get('/manifest.webmanifest')).json();
+  expect(m.share_target).toMatchObject({ method: 'GET', action: '/' });
+  site.set('/blog.xml', rss('Shared Blog', [{ id: '1', title: 'First post' }]));
+  site.set('/page', '<html><head><link rel="alternate" type="application/rss+xml" title="Shared Blog" href="/blog.xml"></head></html>', { type: 'text/html' });
+  site.set('/none', '<html></html>', { type: 'text/html' });
+  await page.goto('/?title=Hi&text=' + encodeURIComponent('Read this ' + site.url('/page') + ' now'));
+  await expect(page.locator('#addUrl')).toHaveValue(site.url('/page'));
+  await expect(page.locator('#addChoices button')).toHaveText(['Shared Blog']);
+  expect(page.url()).not.toContain('text=');
+  await page.locator('#addChoices button').click();
+  await expect(page.locator('#title')).toHaveText('Shared Blog');
+  await page.goto('/?url=' + encodeURIComponent(site.url('/none')));
+  await expect(page.locator('#addMsg')).toHaveText('No feed found at this address.');
+});
+
+test('share target: the address survives a reload (for example after login)', async ({ page, site }) => {
+  site.set('/none', '<html></html>', { type: 'text/html' });
+  await page.goto('/?url=' + encodeURIComponent(site.url('/none')));
+  await expect(page.locator('#addMsg')).toHaveText('No feed found at this address.');
+  await page.reload();
+  await expect(page.locator('#addUrl')).toHaveValue(site.url('/none'));
+});
+
+test('swipe an article: right toggles read, left stars', async ({ page, api, site }) => {
+  site.set('/f.xml', rss('F', [{ id: '1', title: 'Swipe me' }]));
+  await api.addFeed(site.url('/f.xml'));
+  await page.goto('/');
+  await expect(page.locator('#items li')).toHaveCount(1);
+  const swipe = (dx) => page.evaluate((dx) => {
+    const b = document.querySelector('#items li button'), mk = (type, x) => new TouchEvent(type, { bubbles: true, cancelable: true,
+      touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: b, clientX: x, clientY: 50 })] });
+    b.dispatchEvent(mk('touchstart', 200)); b.dispatchEvent(mk('touchmove', 200 + dx / 2)); b.dispatchEvent(mk('touchmove', 200 + dx)); b.dispatchEvent(mk('touchend', 200 + dx));
+    b.click();
+  }, dx);
+  await swipe(-120);
+  await expect(page.locator('#items .star')).toHaveCount(1);
+  await expect(page.locator('#doc h1')).toHaveCount(0);
+  await swipe(120);
+  await expect(page.locator('#items li.read')).toHaveCount(1);
+  expect((await api.articles('filter=all'))[0]).toMatchObject({ read: 1, starred: 1 });
+});
