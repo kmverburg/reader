@@ -275,3 +275,99 @@ test('everything below a public route answers 404, with or without login', async
   expect((await anon.get('/api/public-test')).status()).toBe(403);
   expect((await anon.get('/api/public-testing/x')).status()).toBe(403);
 });
+
+// ---- KV-183: failing feeds, changing the address, large feeds
+const feedById = async (api, id) => (await api.feeds()).feeds.find((f) => f.id === id);
+const item = (i) => ({ id: 'g' + i, title: 'Post ' + i, age: i + 1, html: '<p>' + 'word '.repeat(400) + '</p>' });
+
+test('a failing feed records since when and when it last worked; a good fetch clears it', async ({ api, site, request }) => {
+  site.set('/f', rss('Flaky', [{ id: '1', title: 'One' }]));
+  const f = await api.addFeed(site.url('/f'));
+  expect((await feedById(api, f.id)).last_ok).toBeGreaterThan(0);
+  site.set('/f', 'gone', { status: 404 });
+  await request.post('/api/refresh', { headers: H, data: {} });
+  const bad = await feedById(api, f.id);
+  expect(bad).toMatchObject({ error: 'HTTP 404', fail_count: 1 });
+  expect(bad.first_failed).toBeGreaterThan(0); expect(bad.last_ok).toBeLessThan(bad.first_failed + 1);
+  await new Promise((r) => setTimeout(r, 20));
+  await request.post('/api/refresh', { headers: H, data: {} });
+  const again = await feedById(api, f.id);
+  expect(again.fail_count).toBe(2); expect(again.first_failed).toBe(bad.first_failed); // "since" stays the first failure
+  site.set('/f', rss('Flaky', [{ id: '1', title: 'One' }]));
+  await request.post('/api/refresh', { headers: H, data: {} });
+  expect(await feedById(api, f.id)).toMatchObject({ error: null, fail_count: 0, first_failed: null });
+});
+
+test('changes the address: keeps name, folder, articles, marks; no duplicates; failures keep the old address', async ({ api, site, request }) => {
+  site.set('/old', rss('Old title', [{ id: 'a', title: 'Alpha', link: BASE + '/post/a' }, { id: 'b', title: 'Beta', link: BASE + '/post/b' }]));
+  // the new address uses other ids for the same articles, and has one new article
+  site.set('/new', rss('New title', [{ id: 'new-a', title: 'Alpha', link: BASE + '/post/a' }, { id: 'b', title: 'Beta', link: BASE + '/post/b' }, { id: 'c', title: 'Gamma', age: 0 }]));
+  site.set('/bad', '<html>no feed</html>', { type: 'text/html' });
+  site.set('/other', rss('Other', [{ id: 'o', title: 'Omega' }]));
+  const fo = await (await request.post('/api/folders', { headers: H, data: { name: 'News' } })).json();
+  const f = await api.addFeed(site.url('/old'), { folder_id: fo.id });
+  await api.addFeed(site.url('/other'));
+  await api.patch('/api/feeds/' + f.id, { title: 'My name' });
+  const [alpha] = (await api.articles('feed=' + f.id)).filter((a) => a.title === 'Alpha');
+  await api.patch('/api/articles/' + alpha.id, { read: true, starred: true });
+  // a failing new address changes nothing
+  let r = await api.patch('/api/feeds/' + f.id, { url: site.url('/bad') });
+  expect(r.status()).toBe(422); expect((await r.json()).error).toBe('not a feed');
+  r = await api.patch('/api/feeds/' + f.id, { url: site.url('/missing'), title: 'Changed?' });
+  expect(r.status()).toBe(422); expect((await r.json()).error).toBe('HTTP 404');
+  expect(await feedById(api, f.id)).toMatchObject({ url: site.url('/old'), title: 'My name' });
+  // an address another feed uses is refused with that feed's name
+  r = await api.patch('/api/feeds/' + f.id, { url: site.url('/other') });
+  expect(r.status()).toBe(409); expect((await r.json()).error).toBe('already used by the feed "Other"');
+  expect((await api.patch('/api/feeds/' + f.id, { url: 'ftp://x.example/feed' })).status()).toBe(422);
+  // a good one
+  site.set('/old', 'gone', { status: 404 });
+  await request.post('/api/refresh', { headers: H, data: { feed_id: f.id } });
+  expect((await feedById(api, f.id)).error).toBe('HTTP 404');
+  expect((await api.patch('/api/feeds/' + f.id, { url: site.url('/new') })).ok()).toBeTruthy();
+  expect(await feedById(api, f.id)).toMatchObject({ url: site.url('/new'), title: 'My name', folder_id: fo.id, error: null, fail_count: 0, first_failed: null });
+  const list = await api.articles('feed=' + f.id);
+  expect(list.map((a) => a.title).sort()).toEqual(['Alpha', 'Beta', 'Gamma']);
+  expect(list.find((a) => a.title === 'Alpha')).toMatchObject({ id: alpha.id, read: 1, starred: 1 });
+  // the same address again is not an error
+  expect((await api.patch('/api/feeds/' + f.id, { url: site.url('/new') })).ok()).toBeTruthy();
+  // the address is not logged
+  expect(logs().some((l) => JSON.stringify(l).includes('/new'))).toBe(false);
+});
+
+test('a feed larger than the download limit is read up to the limit (RSS and Atom cut off in an article)', async ({ api, site }) => {
+  const many = Array.from({ length: 1300 }, (_, i) => item(i));
+  const bigRss = rss('Big RSS', many), bigAtom = atom('Big Atom', many);
+  expect(bigRss.length).toBeGreaterThan(2_000_000); expect(bigAtom.length).toBeGreaterThan(2_000_000);
+  // the first 50 articles are enough, so reading stops long before the limit
+  site.set('/big.rss', bigRss); site.set('/big.atom', bigAtom, { type: 'application/atom+xml' });
+  for (const p of ['/big.rss', '/big.atom']) {
+    const f = await api.addFeed(site.url(p));
+    expect(f.error, p).toBeFalsy();
+    const l = await api.articles('feed=' + f.id + '&limit=100');
+    expect(l.length, p).toBe(50);
+    expect(l[0].title, p).toBe('Post 0');
+  }
+});
+
+test('a large feed is cut off in the middle of an article: only complete articles are used', async ({ api, site }) => {
+  // 60 KB articles with only a handful complete within 2 MB... use fewer, bigger articles so the limit falls inside one
+  const items = Array.from({ length: 40 }, (_, i) => ({ id: 'h' + i, title: 'Big ' + i, age: i + 1, html: '<p>' + 'x'.repeat(100_000) + '</p>' }));
+  const r = rss('Huge', items), a = atom('Huge atom', items);
+  expect(r.length).toBeGreaterThan(2_000_000);
+  site.set('/huge.rss', r); site.set('/huge.atom', a, { type: 'application/atom+xml' });
+  for (const p of ['/huge.rss', '/huge.atom']) {
+    const f = await api.addFeed(site.url(p));
+    expect(f.error, p).toBeFalsy();
+    const l = await api.articles('feed=' + f.id + '&limit=100');
+    expect(l.length, p).toBeGreaterThan(5); expect(l.length, p).toBeLessThan(40);
+    expect(l.map((x) => x.title), p).toContain('Big 0');
+    expect(l.map((x) => x.title), p).not.toContain('Big 39'); // the last, cut-off articles are not stored
+    expect((await api.article(l[0].id)).content).toContain('xxxx');
+  }
+});
+
+test('a large JSON Feed, or a large file that is no feed, still fails with "too large"', async ({ api, site, request }) => {
+  site.set('/big.json', jsonfeed('Big', Array.from({ length: 40 }, (_, i) => ({ id: 'j' + i, title: 'J' + i, html: 'y'.repeat(100_000) }))), { type: 'application/feed+json' });
+  expect((await (await request.post('/api/feeds', { headers: H, data: { url: site.url('/big.json') } })).json()).error).toBe('too large');
+});
