@@ -1,30 +1,217 @@
-const { test, expect, waitLog } = require('./helpers');
+const { test, expect, waitLog, rss, atom, BASE } = require('./helpers');
 
-test('start page shows the app, who is signed in and an empty list', async ({ page, api }) => {
+const feedRow = (page, name) => page.locator('#tree button.feed', { hasText: name });
+
+test('start page: signed in, empty state, nothing failing', async ({ page, api }) => {
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: 'reader' })).toBeVisible();
   await expect(page.locator('#who')).toHaveText('Signed in as tester@example.com');
-  await expect(page.locator('#list li')).toHaveCount(0);
+  await expect(page.locator('#tree')).toContainText('No feeds yet');
+  await expect(page.locator('#items')).toContainText('No unread articles');
   await expect(page.locator('#err')).toHaveText('');
 });
 
-test('adds an item, keeps it after a reload and deletes it', async ({ page, api }) => {
+test('adds a feed from a website address; asks which one when there are several', async ({ page, api, site }) => {
+  site.set('/blog.xml', rss('Blog', [{ id: '1', title: 'First post' }]));
+  site.set('/c.xml', atom('Comments', [{ id: 'c', title: 'A comment' }]), { type: 'application/atom+xml' });
+  site.set('/single', '<html><head><link rel="alternate" type="application/rss+xml" title="Blog" href="/blog.xml"></head></html>', { type: 'text/html' });
+  site.set('/multi', `<html><head><link rel="alternate" type="application/rss+xml" title="Blog" href="/blog.xml"><link rel="alternate" type="application/atom+xml" title="All comments" href="/c.xml"></head></html>`, { type: 'text/html' });
+  site.set('/empty', '<html></html>', { type: 'text/html' });
   await page.goto('/');
-  await page.getByLabel('New item').fill('First <b>item</b>');
-  await page.getByRole('button', { name: 'Add' }).click();
-  // User text is shown as text, never as HTML.
-  await expect(page.locator('#list li')).toHaveText(/First <b>item<\/b>/);
-  await page.reload();
-  await expect(page.locator('#list li')).toHaveCount(1);
-  await page.getByRole('button', { name: /^Delete First/ }).click();
-  await expect(page.locator('#list li')).toHaveCount(0);
-  expect(await api.list()).toEqual([]);
+  await page.getByRole('button', { name: '+ Feed' }).click();
+  await page.getByLabel('Feed address or website').fill(site.url('/empty'));
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(page.locator('#addMsg')).toHaveText('No feed found at this address.');
+  await page.getByLabel('Feed address or website').fill('ftp://example.com/x');
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(page.locator('#addMsg')).toContainText('only http and https');
+  await page.getByLabel('Feed address or website').fill(site.url('/multi'));
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(page.locator('#addChoices button')).toHaveText(['Blog', 'All comments']);
+  await page.getByRole('button', { name: 'All comments' }).click();
+  await expect(page.locator('#title')).toHaveText('Comments');
+  await expect(page.locator('#items li')).toHaveCount(1);
+  await page.getByRole('button', { name: '+ Feed' }).click();
+  await page.getByLabel('Feed address or website').fill(site.url('/single'));
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(page.locator('#title')).toHaveText('Blog');
+  await expect(feedRow(page, 'Blog')).toContainText('1');
 });
 
-test('shows the items that are already stored', async ({ page, api }) => {
-  await api.add('One'); await api.add('Two');
+test('folders: create, move a feed, rename, remove; feed rename and remove', async ({ page, api, site }) => {
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'A1' }]));
+  await api.addFeed(site.url('/a'));
   await page.goto('/');
-  await expect(page.locator('#list li')).toHaveText([/One/, /Two/]);
+  await page.getByRole('button', { name: '+ Folder' }).click();
+  await page.locator('#folderName').fill('News');
+  await page.locator('#dFolder').getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('#tree button.folder')).toContainText('News');
+  await feedRow(page, 'Alpha').click();
+  await page.getByRole('button', { name: 'Feed options' }).click();
+  await page.locator('#feedTitle').fill('Alpha renamed');
+  await page.locator('#feedFolder').selectOption({ label: 'News' });
+  await page.locator('#dFeed').getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('#title')).toHaveText('Alpha renamed');
+  expect((await api.feeds()).feeds[0]).toMatchObject({ title: 'Alpha renamed', folder_id: (await api.feeds()).folders[0].id });
+  await page.locator('#tree button.folder').click();
+  await expect(page.locator('#title')).toHaveText('News');
+  await expect(page.locator('#items li')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Folder options' }).click();
+  await page.locator('#folderName').fill('World');
+  await page.locator('#dFolder').getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('#title')).toHaveText('World');
+  page.once('dialog', (d) => d.accept());
+  await page.getByRole('button', { name: 'Folder options' }).click();
+  await page.getByRole('button', { name: 'Remove folder' }).click();
+  await expect(page.locator('#tree button.folder')).toHaveCount(0);
+  await expect(feedRow(page, 'Alpha renamed')).toBeVisible();
+  await feedRow(page, 'Alpha renamed').click();
+  page.once('dialog', (d) => d.accept());
+  await page.getByRole('button', { name: 'Feed options' }).click();
+  await page.getByRole('button', { name: 'Remove feed' }).click();
+  await expect(page.locator('#tree')).toContainText('No feeds yet');
+  await expect(page.locator('#title')).toHaveText('All articles');
+});
+
+test('reading: list newest first, unread counts, mark read on open, star, original link, tabs, search, mark all read', async ({ page, api, site }) => {
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'Old post', age: 5, html: '<p>about <b>zebras</b></p><img src="https://example.com/p.png" alt="pic">' }, { id: '2', title: 'New post', age: 1, link: 'https://example.com/new' }]));
+  site.set('/b', atom('Beta', [{ id: 'b1', title: 'Beta post', age: 3 }]), { type: 'application/atom+xml' });
+  await api.addFeed(site.url('/a')); await api.addFeed(site.url('/b'));
+  await page.goto('/');
+  await expect(page.locator('#items li .t')).toHaveText(['New post', 'Beta post', 'Old post']);
+  await expect(page.locator('#tree button').first()).toContainText('3');
+  await feedRow(page, 'Alpha').click();
+  await expect(page.locator('#items li .t')).toHaveText(['New post', 'Old post']);
+  await page.locator('#items li', { hasText: 'New post' }).click();
+  await expect(page.locator('#doc h1')).toHaveText('New post');
+  await expect(page.locator('#orig')).toHaveAttribute('href', 'https://example.com/new');
+  await expect(page.locator('#orig')).toHaveAttribute('target', '_blank');
+  await expect(feedRow(page, 'Alpha')).toContainText('1'); // marked read by opening
+  await expect(page.locator('#items li', { hasText: 'New post' })).toHaveClass(/read/);
+  expect((await api.articles('filter=unread')).map((a) => a.title)).not.toContain('New post');
+  await page.locator('#star').click();
+  await expect(page.locator('#star')).toHaveText('★ Starred');
+  await page.getByRole('button', { name: 'Mark unread' }).click();
+  await expect(feedRow(page, 'Alpha')).toContainText('2');
+  await page.getByRole('button', { name: 'Starred', exact: true }).click();
+  await expect(page.locator('#items li .t')).toHaveText(['★ New post']);
+  await page.getByRole('button', { name: 'All', exact: true }).click();
+  await page.locator('#items li', { hasText: 'Old post' }).click();
+  await expect(page.locator('#content img')).toHaveAttribute('src', 'https://example.com/p.png');
+  await page.getByLabel('Search').fill('zebra');
+  await expect(page.locator('#items li .t')).toHaveText(['Old post']);
+  await page.getByLabel('Search').fill('nothing like this');
+  await expect(page.locator('#items')).toContainText('Nothing found');
+  await page.getByLabel('Search').fill('');
+  await page.getByRole('button', { name: 'Unread', exact: true }).click();
+  await page.getByRole('button', { name: 'Mark all read' }).click();
+  await expect(page.locator('#items')).toContainText('No unread articles');
+  await expect(feedRow(page, 'Alpha')).not.toContainText('1');
+  expect((await api.articles('filter=unread&feed=' + (await api.feeds()).feeds.find((f) => f.title === 'Beta').id))).toHaveLength(1); // scoped to Alpha
+});
+
+test('refresh button fetches new articles; a failing feed shows a mark with the reason', async ({ page, api, site }) => {
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'One' }]));
+  site.set('/b', rss('Beta', [{ id: '1', title: 'B one' }]));
+  await api.addFeed(site.url('/a')); await api.addFeed(site.url('/b'));
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'One' }, { id: '2', title: 'Two', age: -0.001 }]));
+  site.set('/b', 'down', { status: 503 });
+  await page.goto('/');
+  await expect(page.locator('#items li')).toHaveCount(2);
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await expect(page.locator('#items li')).toHaveCount(3);
+  await expect(page.locator('#err')).toContainText('1 feed could not be fetched');
+  const mark = feedRow(page, 'Beta').locator('.bad');
+  await expect(mark).toHaveAttribute('title', /HTTP 503/);
+  await expect(feedRow(page, 'Alpha').locator('.bad')).toHaveCount(0);
+  await feedRow(page, 'Beta').click();
+  await page.getByRole('button', { name: 'Feed options' }).click();
+  await expect(page.locator('#feedMsg')).toContainText('HTTP 503');
+});
+
+test('imports an OPML file with folders and exports it again', async ({ page, api, site }) => {
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'A1' }])); site.set('/b', rss('Beta', [{ id: '1', title: 'B1' }]));
+  const opml = `<?xml version="1.0"?><opml version="1.0"><body><outline text="Tech"><outline type="rss" text="Alpha feed" xmlUrl="${site.url('/a')}"/></outline><outline type="rss" text="Beta feed" xmlUrl="${site.url('/b')}"/></body></opml>`;
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Import / export' }).click();
+  await page.locator('#opmlFile').setInputFiles({ name: 'feeder.opml', mimeType: 'text/xml', buffer: Buffer.from(opml) });
+  await expect(page.locator('#opmlMsg')).toHaveText('Added 2 feeds, 0 already there, 1 new folder.');
+  await page.getByRole('button', { name: 'Close' }).click();
+  await expect(page.locator('#tree button.folder')).toContainText('Tech');
+  await expect(feedRow(page, 'Alpha feed')).toBeVisible();
+  await expect(page.locator('#items li')).toHaveCount(2); // fetched right away
+  await page.getByRole('button', { name: 'Import / export' }).click();
+  // The export link downloads the OPML (its content is checked in the API tests).
+  await expect(page.getByRole('link', { name: /Export/ })).toHaveAttribute('href', '/api/opml');
+  await expect(page.getByRole('link', { name: /Export/ })).toHaveAttribute('download', 'reader.opml');
+});
+
+test('hostile article HTML never runs in the page', async ({ page, api, site }) => {
+  const evil = `<p onclick="window.__pwn=1">Hi</p><script>window.__pwn=1</script><img src="/a.png" onerror="window.__pwn=1"><a href="javascript:window.__pwn=1">click me</a><svg onload="window.__pwn=1"></svg><iframe srcdoc="<script>parent.__pwn=1</script>"></iframe>`;
+  site.set('/e', rss('Evil', [{ id: '1', title: 'Evil', html: evil }]));
+  await api.addFeed(site.url('/e'));
+  const violations = [];
+  await page.addInitScript(() => { document.addEventListener('securitypolicyviolation', (e) => (window.__violations = (window.__violations || []).concat(e.violatedDirective))); });
+  await page.goto('/');
+  await page.locator('#items li').click();
+  await expect(page.locator('#content')).toContainText('Hi');
+  await page.locator('#content a').click({ trial: true }).catch(() => {});
+  await page.locator('#content p').click();
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => window.__pwn)).toBeUndefined();
+  expect(await page.locator('#content').evaluate((n) => n.querySelectorAll('script,iframe,svg,[onclick],[onerror]').length)).toBe(0);
+  // The client cleans again, whatever the server sent.
+  const html = await page.evaluate(() => {
+    const d = document.createElement('div');
+    d.append(sanitize('<img src=x onerror=1><a href="JaVaScRiPt:1">a</a><a href="/rel">r</a><svg><a xlink:href="javascript:1">s</a></svg><form><input></form><style>x{}</style><b style="x">ok</b><noscript><p>n</p></noscript><math><mtext><script>1</script></mtext></math><base href="//evil"><div><marquee>m</marquee></div>'));
+    return d.innerHTML;
+  });
+  for (const bad of ['onerror', 'javascript', 'JaVaScRiPt', '<svg', '<form', '<style', 'style=', '<math', '<base', '<script', 'noscript']) expect(html.toLowerCase()).not.toContain(bad.toLowerCase());
+  expect(html).toContain('<b>ok</b>'); expect(html).toContain('<div>m</div>');
+  // A script element added to the page is blocked by the security policy.
+  await page.evaluate(() => { const s = document.createElement('script'); s.textContent = 'window.__pwn = 2'; document.body.append(s); });
+  expect(await page.evaluate(() => window.__pwn)).toBeUndefined();
+  expect(await page.evaluate(() => window.__violations)).toContain('script-src-elem');
+});
+
+test('installable: manifest, icons and service worker; the latest articles stay readable offline', async ({ page, api, site, context, request }) => {
+  const m = await (await request.get('/manifest.webmanifest')).json();
+  expect(m).toMatchObject({ display: 'standalone', start_url: '/', name: 'reader' });
+  for (const i of m.icons) expect((await request.get(i.src)).headers()['content-type']).toContain('image/png');
+  expect(m.icons.map((i) => i.sizes)).toEqual(expect.arrayContaining(['192x192', '512x512']));
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'Offline post', html: '<p>Readable without a connection</p>' }]));
+  await api.addFeed(site.url('/a'));
+  await page.goto('/');
+  await expect(page.locator('#items li')).toHaveCount(1);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.reload(); // now controlled by the service worker
+  await expect(page.locator('#items li')).toHaveCount(1);
+  await page.waitForTimeout(800); // the first articles are fetched ahead
+  await context.setOffline(true);
+  await page.reload();
+  await expect(page.locator('#items li .t')).toHaveText(['Offline post']);
+  await page.locator('#items li').click();
+  await expect(page.locator('#content')).toContainText('Readable without a connection');
+  await context.setOffline(false);
+});
+
+test('phone layout: list, reader full screen with back; wide layout shows both', async ({ page, api, site }) => {
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'Phone post' }]));
+  await api.addFeed(site.url('/a'));
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.goto('/');
+  await expect(page.locator('#nav')).not.toBeInViewport();
+  await page.getByRole('button', { name: 'Menu' }).click();
+  await expect(page.locator('#nav')).toBeInViewport();
+  await feedRow(page, 'Alpha').click();
+  await expect(page.locator('#nav')).not.toBeInViewport();
+  await page.locator('#items li').click();
+  await expect(page.locator('#reader')).toBeInViewport();
+  await expect(page.locator('#doc h1')).toHaveText('Phone post');
+  await page.getByRole('button', { name: 'Back' }).click();
+  await expect(page.locator('#reader')).not.toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(page.locator('#reader')).toBeVisible();
+  await expect(page.locator('#items')).toBeVisible();
 });
 
 test('reports a browser error to the logs without user data', async ({ page, api }) => {

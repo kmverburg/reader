@@ -1,0 +1,39 @@
+// Service worker: the page shell and the latest articles stay available without a connection.
+// Pages and API reads are network first with the last copy as fallback.
+const SHELL = 'reader-shell-v1', DATA = 'reader-data-v1';
+const CACHED_API = /^\/api\/(articles|feeds|me)(\/\d+)?$/;
+
+addEventListener('install', (e) => {
+  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(['/', '/app.js', '/manifest.webmanifest', '/icon-192.png', '/icon.svg'])).then(() => skipWaiting()));
+});
+addEventListener('activate', (e) => {
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== SHELL && k !== DATA).map((k) => caches.delete(k)))).then(() => clients.claim()));
+});
+
+// Keep the newest `max` entries whose path (and query) match `re`.
+async function trim(cache, re, max) {
+  const keys = (await cache.keys()).filter((r) => { const u = new URL(r.url); return re.test(u.pathname + u.search); });
+  for (const r of keys.slice(0, Math.max(0, keys.length - max))) await cache.delete(r);
+}
+async function networkFirst(req, cacheName, fallbackKey) {
+  const cache = await caches.open(cacheName);
+  try {
+    const res = await fetch(req);
+    if (res.ok) {
+      await cache.put(fallbackKey || req, res.clone());
+      if (cacheName === DATA) { await trim(cache, /^\/api\/articles\/\d+$/, 80); await trim(cache, /^\/api\/articles\?/, 20); }
+    }
+    return res;
+  } catch (err) {
+    const hit = await cache.match(fallbackKey || req);
+    if (hit) return hit;
+    if (cacheName === DATA) return new Response('{"error":"offline"}', { status: 503, headers: { 'Content-Type': 'application/json' } });
+    throw err;
+  }
+}
+addEventListener('fetch', (e) => {
+  const req = e.request, u = new URL(req.url);
+  if (req.method !== 'GET' || u.origin !== location.origin) return;
+  if (u.pathname.startsWith('/api/')) { if (CACHED_API.test(u.pathname)) e.respondWith(networkFirst(req, DATA)); return; }
+  e.respondWith(networkFirst(req, SHELL, req.mode === 'navigate' ? '/' : undefined));
+});

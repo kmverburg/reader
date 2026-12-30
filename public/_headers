@@ -1,0 +1,6 @@
+# Static headers. Scripts only from this site (so a script that slips into article HTML cannot run: no inline
+# script, no inline event handlers, no eval), no frames, no plugins.
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer

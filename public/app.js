@@ -1,0 +1,326 @@
+const APP_VERSION = '1';
+// Browser errors go to /api/log (the Worker logs them as errors with source "client"). Only message, stack,
+// page path and app version are sent, never user data. Max 5 per page load.
+let reports = 0;
+const report = (e) => {
+  if (reports >= 5) return; reports++;
+  try {
+    const m = (e && e.message) || e;
+    fetch('/api/log', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: String(m).slice(0, 500), stack: String((e && e.stack) || '').slice(0, 2048), path: location.pathname, version: APP_VERSION }) }).catch(() => {});
+  } catch {}
+};
+addEventListener('error', (ev) => report(ev.error || ev.message));
+addEventListener('unhandledrejection', (ev) => report(ev.reason));
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; }; // text goes in via textContent
+const S = { feeds: [], folders: [], view: { type: 'all' }, tab: 'unread', q: '', articles: [], next: null, cur: null, seq: 0, prefetched: new Set() };
+
+class ApiError extends Error {}
+async function api(path, opts = {}) {
+  let r;
+  try { r = await fetch(path, opts.body && typeof opts.body !== 'string' ? { ...opts, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(opts.body) } : opts); }
+  catch (e) { throw new ApiError('You are offline or the server cannot be reached'); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new ApiError(r.status === 503 && data.error === 'offline' ? 'You are offline' : data.error || path + ' answered ' + r.status);
+  return data;
+}
+const say = (msg) => { $('err').textContent = msg || ''; };
+const fail = (e) => { say(e instanceof ApiError ? e.message : 'Something went wrong'); if (!(e instanceof ApiError)) report(e); };
+
+// ---- Cleaning article HTML (the Worker cleans it too; this is the second layer, and a CSP blocks scripts as a third).
+const XHTML = 'http://www.w3.org/1999/xhtml';
+const OK_TAGS = new Set('a abbr b blockquote br caption code dd del div dl dt em figcaption figure h1 h2 h3 h4 h5 h6 hr i img ins kbd li ol p pre q s small span strong sub sup table tbody td tfoot th thead tr u ul'.split(' '));
+const DROP = new Set('script style iframe object embed noscript template svg math form head title textarea select button input audio video canvas applet frame frameset link meta base noframes xmp plaintext'.split(' '));
+const OK_ATTR = { a: ['href', 'title'], img: ['src', 'alt', 'title', 'width', 'height'], td: ['colspan', 'rowspan'], th: ['colspan', 'rowspan'], ol: ['start'], abbr: ['title'] };
+const safeUrl = (v) => { try { const u = new URL(v.replace(/[\u0000-\u001f\u007f\s]+/g, '')); return u.protocol === 'https:' || u.protocol === 'http:' || u.protocol === 'mailto:' ? u : null; } catch { return null; } };
+function clean(node) {
+  for (const c of [...node.childNodes]) {
+    if (c.nodeType === 3) continue;
+    if (c.nodeType !== 1) { c.remove(); continue; }
+    const tag = c.localName;
+    if (c.namespaceURI !== XHTML || DROP.has(tag)) { c.remove(); continue; }
+    clean(c);
+    if (!OK_TAGS.has(tag)) { c.replaceWith(...c.childNodes); continue; }
+    for (const a of [...c.attributes]) if (!(OK_ATTR[tag] || []).includes(a.name)) c.removeAttribute(a.name);
+    for (const a of ['width', 'height', 'colspan', 'rowspan', 'start']) if (c.hasAttribute(a) && !/^\d{1,4}$/.test(c.getAttribute(a))) c.removeAttribute(a);
+    if (tag === 'a' || tag === 'img') {
+      const k = tag === 'a' ? 'href' : 'src', u = c.hasAttribute(k) && safeUrl(c.getAttribute(k));
+      if (!u || (tag === 'img' && u.protocol === 'mailto:')) c.removeAttribute(k);
+      else c.setAttribute(k, tag === 'img' ? u.href.replace(/^http:/, 'https:') : u.href);
+      if (tag === 'a') { c.target = '_blank'; c.rel = 'noopener noreferrer nofollow'; } else { c.loading = 'lazy'; c.referrerPolicy = 'no-referrer'; }
+    }
+  }
+}
+function sanitize(html) { const t = document.createElement('template'); t.innerHTML = html || ''; clean(t.content); return t.content; }
+
+// ---- Helpers
+const ago = (ms) => {
+  const m = Math.round((Date.now() - ms) / 60000);
+  if (m < 1) return 'now'; if (m < 60) return m + ' min'; if (m < 1440) return Math.round(m / 60) + ' h';
+  return m < 43200 ? Math.round(m / 1440) + ' d' : new Date(ms).toLocaleDateString();
+};
+const feedOf = (id) => S.feeds.find((f) => f.id === id);
+const inView = (a) => S.view.type === 'all' || (S.view.type === 'feed' ? a.feed_id === S.view.id : (feedOf(a.feed_id) || {}).folder_id === S.view.id);
+
+// ---- Sidebar
+function renderTree() {
+  const tree = $('tree'); tree.textContent = '';
+  const row = (cls, label, n, view, extra) => {
+    const b = el('button', { className: cls }, el('span', { className: 'nm', textContent: label }));
+    if (extra) b.append(extra);
+    if (n) b.append(el('span', { className: 'n', textContent: n }));
+    b.setAttribute('aria-current', String(S.view.type === view.type && S.view.id === view.id));
+    b.onclick = () => select(view);
+    return b;
+  };
+  const feedRow = (f) => {
+    const bad = f.error ? el('span', { className: 'bad', textContent: '⚠', title: 'Last fetch failed: ' + f.error + (f.fail_count > 1 ? ' (' + f.fail_count + ' times)' : '') }) : null;
+    if (bad) bad.setAttribute('aria-label', 'Failing: ' + f.error);
+    return row('feed', f.title || f.url, f.unread, { type: 'feed', id: f.id }, bad);
+  };
+  const total = S.feeds.reduce((n, f) => n + f.unread, 0);
+  tree.append(row('', 'All articles', total, { type: 'all' }));
+  for (const fo of S.folders) {
+    const fs = S.feeds.filter((f) => f.folder_id === fo.id);
+    tree.append(row('folder', fo.name, fs.reduce((n, f) => n + f.unread, 0), { type: 'folder', id: fo.id }), ...fs.map(feedRow));
+  }
+  const ids = new Set(S.folders.map((f) => f.id));
+  tree.append(...S.feeds.filter((f) => !ids.has(f.folder_id)).map(feedRow));
+  if (!S.feeds.length) tree.append(el('p', { className: 'empty', textContent: 'No feeds yet. Add one with "+ Feed" or import an OPML file.' }));
+}
+async function loadFeeds() {
+  const d = await api('/api/feeds');
+  S.feeds = d.feeds; S.folders = d.folders;
+  if (S.view.type === 'feed' && !feedOf(S.view.id)) S.view = { type: 'all' };
+  if (S.view.type === 'folder' && !S.folders.some((f) => f.id === S.view.id)) S.view = { type: 'all' };
+  renderTree(); renderTitle();
+}
+function renderTitle() {
+  const v = S.view;
+  $('title').textContent = v.type === 'all' ? 'All articles' : v.type === 'feed' ? (feedOf(v.id) || {}).title : (S.folders.find((f) => f.id === v.id) || {}).name;
+  $('more').hidden = v.type === 'all';
+  $('more').setAttribute('aria-label', v.type === 'feed' ? 'Feed options' : 'Folder options');
+}
+function select(view) {
+  S.view = view; document.body.classList.remove('nav');
+  renderTree(); renderTitle(); loadList(true);
+}
+
+// ---- Article list
+async function loadList(reset) {
+  const seq = ++S.seq;
+  if (reset) { S.articles = []; S.next = null; }
+  const p = new URLSearchParams({ filter: S.q && S.tab === 'unread' ? 'all' : S.tab });
+  if (S.view.type !== 'all') p.set(S.view.type, S.view.id);
+  if (S.q) p.set('q', S.q);
+  if (!reset && S.next) p.set('before', S.next);
+  try {
+    const d = await api('/api/articles?' + p);
+    if (seq !== S.seq) return;
+    say('');
+    S.articles.push(...d.articles); S.next = d.next;
+    renderList();
+    prefetch(d.articles.slice(0, 15));
+  } catch (e) { if (seq === S.seq) { if (reset) renderList(); fail(e); } }
+}
+// The first articles are fetched ahead, so the service worker keeps them readable offline.
+async function prefetch(list) {
+  for (const a of list) {
+    if (S.prefetched.has(a.id)) continue;
+    S.prefetched.add(a.id);
+    try { await fetch('/api/articles/' + a.id); } catch { return; }
+  }
+}
+function renderList() {
+  const ul = $('items'); ul.textContent = '';
+  for (const a of S.articles) {
+    const f = feedOf(a.feed_id);
+    const b = el('button', {}, el('div', { className: 't', textContent: a.title }),
+      el('div', { className: 'm', textContent: (f ? f.title + ' · ' : '') + ago(a.published) }),
+      el('div', { className: 'x', textContent: a.excerpt || '' }));
+    if (a.starred) b.firstChild.prepend(el('span', { className: 'star', textContent: '★ ' }));
+    b.onclick = () => open(a.id);
+    ul.append(el('li', { className: (a.read ? 'read' : '') + (S.cur && S.cur.id === a.id ? ' sel' : ''), id: 'a' + a.id }, b));
+  }
+  if (!S.articles.length) ul.append(el('li', { className: 'empty', textContent: S.q ? 'Nothing found.' : S.tab === 'unread' ? 'No unread articles.' : S.tab === 'starred' ? 'No starred articles.' : 'No articles.' }));
+  if (S.next) { const m = el('button', { id: 'moreBtn', textContent: 'Load more' }); m.onclick = () => loadList(false); ul.append(el('li', {}, m)); }
+  document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === S.tab)));
+}
+
+// ---- Reading
+async function open(id) {
+  try {
+    const a = await api('/api/articles/' + id);
+    S.cur = a; renderArticle();
+    document.body.dataset.pane = 'read';
+    if (!history.state || !history.state.read) history.pushState({ read: 1 }, '');
+    if (!a.read) setFlags(a, { read: true });
+  } catch (e) { fail(e); }
+}
+function renderArticle() {
+  const a = S.cur, doc = $('doc');
+  doc.className = ''; doc.textContent = '';
+  const c = el('div', { id: 'content' });
+  c.append(sanitize(a.content));
+  if (!c.textContent.trim() && !c.querySelector('img')) c.append(el('p', { textContent: 'This feed has no text for this article. Use "Open original".' }));
+  doc.append(el('h1', { textContent: a.title }),
+    el('p', { id: 'ameta', textContent: [a.feed_title, a.author, new Date(a.published).toLocaleString()].filter(Boolean).join(' · ') }), c);
+  const o = $('orig'); const u = a.link && safeUrl(a.link);
+  if (u && u.protocol !== 'mailto:') { o.href = u.href; o.hidden = false; } else o.hidden = true;
+  $('star').setAttribute('aria-pressed', String(!!a.starred)); $('star').textContent = a.starred ? '★ Starred' : '☆ Star';
+  $('unread').textContent = a.read ? 'Mark unread' : 'Mark read';
+  $('reader').scrollTop = 0;
+  document.querySelectorAll('#items li.sel').forEach((l) => l.classList.remove('sel'));
+  const li = $('a' + a.id); if (li) li.classList.add('sel');
+}
+async function setFlags(a, flags) {
+  try {
+    await api('/api/articles/' + a.id, { method: 'PATCH', body: flags });
+    const was = a.read;
+    Object.assign(a, Object.fromEntries(Object.entries(flags).map(([k, v]) => [k, v ? 1 : 0])));
+    const row = S.articles.find((x) => x.id === a.id);
+    if (row) Object.assign(row, { read: a.read, starred: a.starred });
+    const f = feedOf(a.feed_id);
+    if (f && was !== a.read) { f.unread = Math.max(0, f.unread + (a.read ? -1 : 1)); renderTree(); }
+    renderList(); if (S.cur && S.cur.id === a.id) renderArticle();
+  } catch (e) { fail(e); }
+}
+$('star').onclick = () => S.cur && setFlags(S.cur, { starred: !S.cur.starred });
+$('unread').onclick = () => S.cur && setFlags(S.cur, { read: !S.cur.read });
+const closeReader = () => { document.body.dataset.pane = 'list'; };
+$('back').onclick = () => (history.state && history.state.read ? history.back() : closeReader());
+addEventListener('popstate', closeReader);
+
+// ---- Toolbar
+document.querySelectorAll('.tabs button').forEach((b) => { b.onclick = () => { S.tab = b.dataset.tab; loadList(true); }; });
+let qt;
+$('q').oninput = () => { clearTimeout(qt); qt = setTimeout(() => { S.q = $('q').value.trim(); loadList(true); }, 250); };
+$('menu').onclick = () => document.body.classList.add('nav');
+$('scrim').onclick = () => document.body.classList.remove('nav');
+$('markAll').onclick = async () => {
+  try {
+    await api('/api/articles/read', { method: 'POST', body: S.view.type === 'feed' ? { feed_id: S.view.id } : S.view.type === 'folder' ? { folder_id: S.view.id } : {} });
+    await loadFeeds(); await loadList(true);
+  } catch (e) { fail(e); }
+};
+// Refresh: the server fetches a few feeds per call, so this repeats until none are left.
+let refreshing = false;
+async function refresh() {
+  if (refreshing) return; refreshing = true; $('refresh').disabled = true; $('refresh').setAttribute('aria-busy', 'true');
+  try {
+    let since, left = 1, failed = 0;
+    for (let i = 0; i < 100 && left; i++) {
+      const d = await api('/api/refresh', { method: 'POST', body: { since, ...(S.view.type === 'feed' ? { feed_id: S.view.id } : {}) } });
+      since = d.since; left = d.remaining; failed += d.failed;
+    }
+    await loadFeeds(); await loadList(true);
+    say(failed ? failed + ' feed' + (failed > 1 ? 's' : '') + ' could not be fetched (marked with ⚠)' : '');
+  } catch (e) { fail(e); } finally { refreshing = false; $('refresh').disabled = false; $('refresh').removeAttribute('aria-busy'); }
+}
+$('refresh').onclick = refresh;
+
+// ---- Dialogs
+document.querySelectorAll('dialog [data-close]').forEach((b) => { b.onclick = () => b.closest('dialog').close(); });
+document.querySelectorAll('dialog form').forEach((f) => { f.onsubmit = (ev) => ev.preventDefault(); });
+const folderOptions = (sel, current) => {
+  sel.textContent = ''; sel.append(el('option', { value: '', textContent: 'No folder' }));
+  for (const f of S.folders) sel.append(el('option', { value: f.id, textContent: f.name }));
+  sel.value = current == null ? '' : String(current);
+};
+const folderVal = (sel) => (sel.value ? Number(sel.value) : null);
+
+$('addBtn').onclick = () => {
+  document.body.classList.remove('nav');
+  $('addUrl').value = ''; $('addMsg').textContent = ''; $('addChoices').textContent = '';
+  folderOptions($('addFolderSel'), S.view.type === 'folder' ? S.view.id : S.view.type === 'feed' ? (feedOf(S.view.id) || {}).folder_id : null);
+  $('dAdd').showModal();
+};
+async function addFeed(url) {
+  const f = await api('/api/feeds', { method: 'POST', body: { url, folder_id: folderVal($('addFolderSel')) } });
+  $('dAdd').close();
+  await loadFeeds(); select({ type: 'feed', id: f.id });
+}
+$('fAdd').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const msg = $('addMsg'), choices = $('addChoices'); choices.textContent = ''; msg.className = 'msg'; msg.textContent = 'Looking for a feed…'; $('addGo').disabled = true;
+  try {
+    const { feeds } = await api('/api/feeds/discover', { method: 'POST', body: { url: $('addUrl').value } });
+    if (!feeds.length) { msg.className = 'msg bad'; msg.textContent = 'No feed found at this address.'; }
+    else if (feeds.length === 1) { msg.textContent = 'Adding…'; await addFeed(feeds[0].url); }
+    else {
+      msg.textContent = 'This site has several feeds. Choose one:';
+      for (const f of feeds) {
+        const b = el('button', { type: 'button', textContent: f.title || f.url });
+        b.onclick = () => addFeed(f.url).catch((e) => { msg.className = 'msg bad'; msg.textContent = e.message; });
+        choices.append(el('li', {}, b));
+      }
+    }
+  } catch (e) { msg.className = 'msg bad'; msg.textContent = e.message; } finally { $('addGo').disabled = false; }
+};
+
+$('more').onclick = () => {
+  if (S.view.type === 'feed') {
+    const f = feedOf(S.view.id);
+    $('feedTitle').value = f.title; folderOptions($('feedFolder'), f.folder_id);
+    $('feedMsg').textContent = f.error ? 'Last fetch failed: ' + f.error : ''; $('feedMsg').className = 'msg' + (f.error ? ' bad' : '');
+    $('dFeed').showModal();
+  } else openFolder(S.folders.find((f) => f.id === S.view.id));
+};
+$('fFeed').onsubmit = async (ev) => {
+  ev.preventDefault();
+  try {
+    await api('/api/feeds/' + S.view.id, { method: 'PATCH', body: { title: $('feedTitle').value, folder_id: folderVal($('feedFolder')) } });
+    $('dFeed').close(); await loadFeeds();
+  } catch (e) { $('feedMsg').className = 'msg bad'; $('feedMsg').textContent = e.message; }
+};
+$('feedDel').onclick = async () => {
+  if (!confirm('Remove this feed and its articles?')) return;
+  try { await api('/api/feeds/' + S.view.id, { method: 'DELETE' }); $('dFeed').close(); S.view = { type: 'all' }; await loadFeeds(); await loadList(true); } catch (e) { fail(e); }
+};
+
+let editFolder = null;
+function openFolder(fo) {
+  editFolder = fo || null;
+  $('folderHead').textContent = fo ? 'Folder' : 'New folder'; $('folderName').value = fo ? fo.name : ''; $('folderMsg').textContent = '';
+  $('folderDel').hidden = !fo; $('dFolder').showModal();
+}
+$('addFolder').onclick = () => { document.body.classList.remove('nav'); openFolder(null); };
+$('fFolder').onsubmit = async (ev) => {
+  ev.preventDefault();
+  try {
+    if (editFolder) await api('/api/folders/' + editFolder.id, { method: 'PATCH', body: { name: $('folderName').value } });
+    else await api('/api/folders', { method: 'POST', body: { name: $('folderName').value } });
+    $('dFolder').close(); await loadFeeds();
+  } catch (e) { $('folderMsg').textContent = e.message; }
+};
+$('folderDel').onclick = async () => {
+  if (!confirm('Remove this folder? Its feeds stay, without a folder.')) return;
+  try { await api('/api/folders/' + editFolder.id, { method: 'DELETE' }); $('dFolder').close(); S.view = { type: 'all' }; await loadFeeds(); await loadList(true); } catch (e) { fail(e); }
+};
+
+$('opmlBtn').onclick = () => { document.body.classList.remove('nav'); $('opmlMsg').textContent = ''; $('opmlFile').value = ''; $('dOpml').showModal(); };
+$('opmlFile').onchange = async () => {
+  const file = $('opmlFile').files[0]; if (!file) return;
+  const msg = $('opmlMsg'); msg.className = 'msg'; msg.textContent = 'Importing…';
+  try {
+    const d = await api('/api/opml', { method: 'POST', headers: { 'Content-Type': 'text/xml' }, body: await file.text() });
+    msg.textContent = `Added ${d.added} feed${d.added === 1 ? '' : 's'}, ${d.skipped} already there, ${d.folders} new folder${d.folders === 1 ? '' : 's'}. Fetching articles…`;
+    await loadFeeds(); await refresh();
+    msg.textContent = `Added ${d.added} feed${d.added === 1 ? '' : 's'}, ${d.skipped} already there, ${d.folders} new folder${d.folders === 1 ? '' : 's'}.`;
+  } catch (e) { msg.className = 'msg bad'; msg.textContent = e.message; }
+};
+
+// ---- Start
+async function init() {
+  try {
+    const me = await api('/api/me');
+    $('who').textContent = me.email ? 'Signed in as ' + me.email : '';
+    await loadFeeds(); await loadList(true);
+  } catch (e) { fail(e); }
+}
+let last = Date.now();
+document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - last > 300000) { last = Date.now(); loadFeeds().then(() => loadList(true)).catch(fail); } });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+init();
