@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Reader",
+  "description": "Unread count and one-click follow for Reader (reader.kmverburg.nl).",
+  "version": "1.0.0",
+  "permissions": ["activeTab", "storage", "alarms"],
+  "host_permissions": ["https://reader.kmverburg.nl/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "Reader", "default_popup": "popup.html" },
+  "content_scripts": [{ "matches": ["https://reader.kmverburg.nl/*"], "js": ["page.js"], "run_at": "document_start" }],
+  "icons": { "192": "icon.png" }
+}

@@ -1,4 +1,4 @@
-const APP_VERSION = '1';
+const APP_VERSION = '2';
 // Browser errors go to /api/log (the Worker logs them as errors with source "client"). Only message, stack,
 // page path and app version are sent, never user data. Max 5 per page load.
 let reports = 0;
@@ -311,6 +311,51 @@ $('opmlFile').onchange = async () => {
     msg.textContent = `Added ${d.added} feed${d.added === 1 ? '' : 's'}, ${d.skipped} already there, ${d.folders} new folder${d.folders === 1 ? '' : 's'}.`;
   } catch (e) { msg.className = 'msg bad'; msg.textContent = e.message; }
 };
+
+// ---- Brave extension: the files are served from /extension/ (the folder extension/ in the repo); the zip is made here.
+const EXT_FILES = ['manifest.json', 'config.js', 'common.js', 'background.js', 'popup.html', 'popup.js', 'page.js', 'icon.png'];
+const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = crcTable[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+function zip(files) { // files: [{name, data: Uint8Array}], stored without compression
+  const enc = new TextEncoder(), parts = [], dir = []; let off = 0;
+  for (const f of files) {
+    const n = enc.encode('reader-extension/' + f.name), crc = crc32(f.data);
+    const h = new DataView(new ArrayBuffer(30)); // local header
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x800, true); h.setUint32(14, crc, true);
+    h.setUint32(18, f.data.length, true); h.setUint32(22, f.data.length, true); h.setUint16(26, n.length, true);
+    const c = new DataView(new ArrayBuffer(46)); // central directory entry
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x800, true); c.setUint32(16, crc, true);
+    c.setUint32(20, f.data.length, true); c.setUint32(24, f.data.length, true); c.setUint16(28, n.length, true); c.setUint32(42, off, true);
+    parts.push(h, n, f.data); dir.push(c, n); off += 30 + n.length + f.data.length;
+  }
+  const size = dir.reduce((s, p) => s + (p.byteLength ?? p.length), 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, size, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...dir, e], { type: 'application/zip' });
+}
+const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+async function openExt() {
+  document.body.classList.remove('nav');
+  const msg = $('extVer'); msg.className = 'msg'; msg.textContent = ''; $('dExt').showModal();
+  try {
+    const latest = (await api('/extension/manifest.json')).version, have = document.documentElement.dataset.readerExtension;
+    msg.textContent = !have ? 'Latest version: ' + latest + '. The extension is not installed in this browser.'
+      : newer(latest, have) ? 'A newer version is available: ' + latest + ' (installed: ' + have + '). Download it and reload the extension.'
+      : 'Installed version ' + have + ' is up to date.';
+    if (have && newer(latest, have)) msg.className = 'msg bad';
+  } catch (e) { msg.textContent = e.message; }
+}
+$('extBtn').onclick = openExt;
+$('extDl').onclick = async () => {
+  try {
+    const files = await Promise.all(EXT_FILES.map(async (name) => {
+      const r = await fetch('/extension/' + name); if (!r.ok) throw new ApiError('Could not download ' + name);
+      return { name, data: new Uint8Array(await r.arrayBuffer()) };
+    }));
+    const a = el('a', { href: URL.createObjectURL(zip(files)), download: 'reader-extension.zip' });
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  } catch (e) { $('extVer').className = 'msg bad'; $('extVer').textContent = e.message || 'Download failed'; }
+};
+if (location.hash === '#extension') setTimeout(openExt, 0);
 
 // ---- Start
 async function init() {

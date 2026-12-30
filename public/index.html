@@ -87,6 +87,7 @@
   dialog .row { display: flex; gap: .5rem; margin-top: 1rem; flex-wrap: wrap; }
   dialog .row .sp { flex: 1; }
   dialog .msg { min-height: 1.4rem; margin: .5rem 0 0; font-size: .9rem; }
+  dialog ol { padding-left: 1.2rem; }
   dialog ul { list-style: none; padding: 0; margin: .5rem 0 0; }
   dialog li button { width: 100%; text-align: left; margin-bottom: .3rem; }
   @media (min-width: 900px) {
@@ -103,7 +104,7 @@
   <aside id="nav" aria-label="Feeds">
     <div class="navhead"><strong>reader</strong><button id="addFolder" title="New folder">+ Folder</button><button id="addBtn" class="primary">+ Feed</button></div>
     <nav id="tree"></nav>
-    <div class="navfoot"><button id="opmlBtn">Import / export</button><span id="who"></span></div>
+    <div class="navfoot"><button id="opmlBtn">Import / export</button><button id="extBtn">Brave extension</button><span id="who"></span></div>
   </aside>
   <div id="scrim"></div>
   <section id="list" aria-label="Articles">
@@ -164,6 +165,20 @@
   <label for="opmlFile">Import an OPML file (from Feeder or another reader)</label><input id="opmlFile" type="file" accept=".opml,.xml,text/xml,text/x-opml">
   <p class="msg" id="opmlMsg" role="status"></p>
   <div class="row"><a href="/api/opml" download="reader.opml">Export all feeds (OPML)</a><span class="sp"></span><button type="button" data-close>Close</button></div>
+</form></dialog>
+
+<dialog id="dExt"><form method="dialog">
+  <h3>Brave extension</h3>
+  <p>Shows the unread count on the toolbar icon and follows the site you are on with one click. It uses your Reader login in the browser and stores no password.</p>
+  <p class="msg" id="extVer" role="status"></p>
+  <ol>
+    <li>Download the extension and unzip it into a folder you keep (Brave loads it from there).</li>
+    <li>In Brave open <code>brave://extensions</code> and turn on <b>Developer mode</b>.</li>
+    <li>Click <b>Load unpacked</b> and choose the unzipped folder.</li>
+    <li>Pin Reader from the puzzle-piece menu. Sign in to Reader in Brave first if the popup says "Sign in".</li>
+  </ol>
+  <p>To update: download again, replace the files in the same folder and click the reload icon on <code>brave://extensions</code>.</p>
+  <div class="row"><button type="button" class="primary" id="extDl">Download extension (zip)</button><span class="sp"></span><button type="button" data-close>Close</button></div>
 </form></dialog>
 
 <script src="/app.js"></script>
