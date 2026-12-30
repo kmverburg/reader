@@ -221,3 +221,32 @@ test('reports a browser error to the logs without user data', async ({ page, api
   expect(hit.length).toBe(1);
   expect(hit[0].level).toBe('error');
 });
+
+test('filter rules: from an article, preview, hidden tab, turn off', async ({ page, api, site }) => {
+  site.set('/r.xml', rss('Rules', [{ id: '1', title: 'Sponsored: buy now' }, { id: '2', title: 'Real news' }]));
+  await api.addFeed(site.url('/r.xml'));
+  await page.goto('/');
+  await expect(page.locator('#items li')).toHaveCount(2);
+  await page.locator('#items li', { hasText: 'Sponsored' }).click();
+  await page.getByRole('button', { name: 'Filter articles like this' }).click();
+  await expect(page.locator('#ruleWords')).toHaveValue('Sponsored: buy now');
+  await expect(page.locator('#ruleScope')).toHaveValue(/^feed:/);
+  await page.locator('#ruleWords').fill('sponsored');
+  await expect(page.locator('#rulePreview')).toHaveText(/Would catch 1 of the 2 most recent/);
+  await expect(page.locator('#rulePreviewList li')).toHaveText(['Sponsored: buy now']);
+  await page.locator('#fRule').getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('#dRules')).toContainText('star wins over hide');
+  await expect(page.locator('#ruleList')).toContainText('Hide in feed Rules if title contains "sponsored"');
+  await page.locator('#dRules [data-close]').click();
+  await expect(page.locator('#items li')).toHaveCount(1);
+  await expect(page.locator('#items')).toContainText('Real news');
+  await page.locator('.tabs button[data-tab="hidden"]').click();
+  await expect(page.locator('#items')).toContainText('Hidden by: Hide in feed Rules if title contains "sponsored"');
+  await page.getByRole('button', { name: 'Filter rules' }).click();
+  await page.locator('#ruleList input[type=checkbox]').uncheck();
+  await page.locator('#dRules [data-close]').click();
+  await expect(page.locator('#items')).toContainText('No hidden articles');
+  await page.locator('.tabs button[data-tab="all"]').click();
+  await expect(page.locator('#items li')).toHaveCount(2);
+  await expect(page.locator('#err')).toHaveText('');
+});
