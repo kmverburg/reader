@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "test": "playwright test",
-    "check": "node --check src/worker.js && node --check src/access.js && node --check scripts/access-settings.js",
+    "check": "node --check src/worker.js && node --check public/app.js && node --check public/sw.js && node --check src/access.js && node --check src/feeds.js && node --check src/opml.js && node --check scripts/access-settings.js",
     "dev": "node scripts/dev.js"
   },
   "devDependencies": {

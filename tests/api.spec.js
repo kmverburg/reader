@@ -1,8 +1,8 @@
-const { test, expect, login, waitLog } = require('./helpers');
+const { test, expect, login, waitLog, logs, BASE, rss, atom, jsonfeed } = require('./helpers');
 
 test('every API route refuses a request without login', async ({ playwright, baseURL }) => {
   const anon = await playwright.request.newContext({ baseURL, extraHTTPHeaders: { 'Cf-Access-Jwt-Assertion': '' } });
-  for (const [m, p] of [['get', '/api/items'], ['post', '/api/items'], ['delete', '/api/items/x'], ['get', '/api/me'], ['post', '/api/log'], ['get', '/api/nothing']]) {
+  for (const [m, p] of [['get', '/api/feeds'], ['post', '/api/feeds'], ['post', '/api/feeds/discover'], ['patch', '/api/feeds/1'], ['delete', '/api/feeds/1'], ['post', '/api/folders'], ['patch', '/api/folders/1'], ['delete', '/api/folders/1'], ['get', '/api/articles'], ['get', '/api/articles/1'], ['patch', '/api/articles/1'], ['post', '/api/articles/read'], ['post', '/api/refresh'], ['get', '/api/opml'], ['post', '/api/opml'], ['get', '/api/me'], ['post', '/api/log'], ['get', '/api/nothing']]) {
     expect((await anon[m](p)).status(), `${m} ${p}`).toBe(403);
   }
 });
@@ -18,7 +18,7 @@ test('refuses tokens that are not a valid Access login', async ({ playwright, ba
     'an unknown key': login({}, { kid: 'other' }),
   };
   for (const [what, headers] of Object.entries(bad)) {
-    const r = await request.get('/api/items', { headers });
+    const r = await request.get('/api/feeds', { headers });
     expect(r.status(), what).toBe(403);
   }
   // A good payload with a tampered signature.
@@ -28,27 +28,230 @@ test('refuses tokens that are not a valid Access login', async ({ playwright, ba
   expect((await request.get('/api/me', { headers: login({ email: 'me@example.com' }) })).status()).toBe(200);
 });
 
-test('items: add, list, validate, delete', async ({ request, api }) => {
-  const H = login();
-  expect(await api.list()).toEqual([]);
-  const r = await request.post('/api/items', { headers: H, data: { text: '  Milk  ' } });
-  expect(r.status()).toBe(201);
-  const item = await r.json();
-  expect(item.text).toBe('Milk');
-  expect(await api.list()).toHaveLength(1);
-  expect((await request.post('/api/items', { headers: H, data: { text: '   ' } })).status()).toBe(400);
-  expect((await request.post('/api/items', { headers: H, data: 'nope', })).status()).toBe(400);
-  expect((await request.put('/api/items', { headers: H, data: {} })).status()).toBe(405);
-  expect((await request.delete('/api/items/' + item.id, { headers: H })).ok()).toBeTruthy();
-  expect(await api.list()).toEqual([]);
+const H = login();
+const ids = (l) => l.map((a) => a.title);
+const SCHEDULED = 'http://localhost:8788/__scheduled';
+
+test('adds RSS, Atom and JSON Feed and stores their articles', async ({ api, site }) => {
+  site.set('/rss', rss('RSS feed', [{ id: 'r1', title: 'Rss one', age: 2 }, { id: 'r2', title: 'Rss two', age: 1 }]));
+  site.set('/atom', atom('Atom feed', [{ id: 'a1', title: 'Atom one', age: 3 }]), { type: 'application/atom+xml' });
+  site.set('/json', jsonfeed('JSON feed', [{ id: 'j1', title: 'Json one', age: 4 }]), { type: 'application/feed+json' });
+  const f1 = await api.addFeed(site.url('/rss')), f2 = await api.addFeed(site.url('/atom')), f3 = await api.addFeed(site.url('/json'));
+  expect([f1.title, f2.title, f3.title]).toEqual(['RSS feed', 'Atom feed', 'JSON feed']);
+  expect(f1.unread).toBe(2);
+  expect(ids(await api.articles())).toEqual(['Rss two', 'Rss one', 'Atom one', 'Json one']); // newest first
+  const [a] = await api.articles('feed=' + f2.id);
+  expect(await api.article(a.id)).toMatchObject({ title: 'Atom one', author: 'Ann', feed_title: 'Atom feed', content: '<p>Text of Atom one</p>' });
+});
+
+test('rejects bad addresses and things that are not feeds', async ({ api, site, request }) => {
+  site.set('/page', '<html><body>hello</body></html>', { type: 'text/html' });
+  site.set('/big', 'x'.repeat(2_100_000), { type: 'text/plain' });
+  for (const [url, msg] of [['ftp://example.com/feed', /http and https/], ['javascript:alert(1)', /http and https/], ['file:///etc/passwd', /http and https/], ['', /web address/], ['http://u:p@example.com/', /login/]]) {
+    const r = await request.post('/api/feeds', { headers: H, data: { url } });
+    expect(r.status(), url).toBe(422); expect((await r.json()).error).toMatch(msg);
+  }
+  expect((await request.post('/api/feeds/discover', { headers: H, data: { url: 'data:text/html,hi' } })).status()).toBe(422);
+  expect((await (await request.post('/api/feeds', { headers: H, data: { url: site.url('/page') } })).json()).error).toBe('not a feed');
+  expect((await (await request.post('/api/feeds', { headers: H, data: { url: site.url('/missing') } })).json()).error).toBe('HTTP 404');
+  expect((await (await request.post('/api/feeds', { headers: H, data: { url: site.url('/big') } })).json()).error).toBe('too large');
+  expect((await request.post('/api/feeds', { headers: H, data: 'nope' })).status()).toBe(400);
+  expect((await api.feeds()).feeds).toEqual([]);
+});
+
+test('a download that never answers is cut off', async ({ api, site, request }) => {
+  test.setTimeout(30000);
+  site.set('/hang', 'x', { hang: true });
+  const r = await request.post('/api/feeds', { headers: H, data: { url: site.url('/hang') } });
+  expect(r.status()).toBe(422); expect((await r.json()).error).toBe('timed out');
+});
+
+test('finds the feed of a website, lets you choose between several', async ({ api, site, request }) => {
+  site.set('/feed.xml', rss('Blog', [{ id: 'b1', title: 'Post' }]));
+  site.set('/comments.xml', rss('Comments', [{ id: 'c1', title: 'Comment' }]));
+  site.set('/one', `<html><head><link rel="alternate" type="application/rss+xml" title="Blog" href="/feed.xml"><link rel="alternate" type="application/json" href="/wp-json/x"></head></html>`, { type: 'text/html' });
+  site.set('/two', `<html><head><link rel="alternate" type="application/rss+xml" title="Blog" href="/feed.xml"><link rel="alternate" type="application/atom+xml" title="Comments" href="${site.url('/comments.xml')}"></head></html>`, { type: 'text/html' });
+  site.set('/none', '<html><head></head></html>', { type: 'text/html' });
+  const d = async (u) => (await (await request.post('/api/feeds/discover', { headers: H, data: { url: u } })).json()).feeds;
+  expect(await d(site.url('/one'))).toEqual([{ url: site.url('/feed.xml'), title: 'Blog' }]);
+  expect(await d(site.url('/two'))).toHaveLength(2);
+  expect(await d(site.url('/feed.xml'))).toEqual([{ url: site.url('/feed.xml'), title: 'Blog' }]);
+  expect(await d(site.url('/none'))).toEqual([{ url: site.url('/feed.xml'), title: 'Blog' }]); // usual path /feed.xml
+  site.clear();
+  site.set('/none', '<html></html>', { type: 'text/html' });
+  expect(await d(site.url('/none'))).toEqual([]);
+});
+
+test('folders, rename, move and remove a feed', async ({ api, site, request }) => {
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'A1' }]));
+  const fo = await (await request.post('/api/folders', { headers: H, data: { name: ' News ' } })).json();
+  expect(fo.name).toBe('News');
+  expect((await request.post('/api/folders', { headers: H, data: { name: 'News' } })).status()).toBe(409);
+  expect((await request.post('/api/folders', { headers: H, data: { name: ' ' } })).status()).toBe(400);
+  const f = await api.addFeed(site.url('/a'), { folder_id: fo.id });
+  expect(f.folder_id).toBe(fo.id);
+  expect((await api.addFeed(site.url('/a'))).error).toBe('already added');
+  expect((await api.addFeed(site.url('/a?x'), { folder_id: 999 })).error).toBe('unknown folder');
+  expect((await api.patch('/api/feeds/' + f.id, { title: 'Renamed', folder_id: null })).ok()).toBeTruthy();
+  expect((await api.feeds()).feeds[0]).toMatchObject({ title: 'Renamed', folder_id: null });
+  expect((await api.patch('/api/feeds/' + f.id, { folder_id: 999 })).status()).toBe(400);
+  expect((await api.patch('/api/feeds/9999', { title: 'x' })).status()).toBe(404);
+  await api.patch('/api/feeds/' + f.id, { folder_id: fo.id });
+  expect((await api.patch('/api/folders/' + fo.id, { name: 'World' })).ok()).toBeTruthy();
+  expect((await api.articles('folder=' + fo.id))).toHaveLength(1);
+  await request.delete('/api/folders/' + fo.id, { headers: H }); // feed stays
+  expect((await api.feeds())).toMatchObject({ folders: [], feeds: [{ folder_id: null }] });
+  await request.delete('/api/feeds/' + f.id, { headers: H });
+  expect(await api.articles()).toEqual([]);
+});
+
+test('article list: filters, search, paging, read, star, mark all read', async ({ api, site, request }) => {
+  const items = Array.from({ length: 35 }, (_, i) => ({ id: 'p' + i, title: 'Post ' + i, age: i + 1, html: i === 3 ? '<p>about Kangaroos</p>' : '<p>plain</p>' }));
+  site.set('/a', rss('Alpha', items));
+  site.set('/b', rss('Beta', [{ id: 'b1', title: 'Beta post', age: 0.5 }]));
+  const a = await api.addFeed(site.url('/a')), b = await api.addFeed(site.url('/b'));
+  const j = await (await request.get('/api/articles?limit=10', { headers: H })).json();
+  expect(j.articles).toHaveLength(10); expect(j.next).toBeTruthy();
+  expect(j.articles[0].title).toBe('Beta post');
+  expect(j.articles[0]).toHaveProperty('excerpt');
+  const all = []; let next = null;
+  do { const r = await api.articles('limit=20' + (next ? '&before=' + next : '')); all.push(...r); next = null; if (r.length === 20) next = `${r[19].published}_${r[19].id}`; } while (next);
+  expect(all).toHaveLength(36);
+  expect(new Set(all.map((x) => x.id)).size).toBe(36);
+  expect(ids(await api.articles('q=kangaroo'))).toEqual(['Post 3']);
+  expect(ids(await api.articles('q=BETA'))).toEqual(['Beta post']);
+  expect(await api.articles('q=%25')).toEqual([]);
+  const target = (await api.articles('feed=' + b.id))[0];
+  expect((await api.patch('/api/articles/' + target.id, { read: true, starred: true })).ok()).toBeTruthy();
+  expect((await api.patch('/api/articles/' + target.id, { read: 'yes' })).status()).toBe(400);
+  expect((await api.patch('/api/articles/99999', { read: true })).status()).toBe(404);
+  expect(ids(await api.articles('filter=starred'))).toEqual(['Beta post']);
+  expect(await api.articles('filter=unread&feed=' + b.id)).toEqual([]);
+  expect((await api.feeds()).feeds.find((f) => f.id === b.id).unread).toBe(0);
+  expect((await api.post('/api/articles/read', { feed_id: a.id })).ok()).toBeTruthy();
+  expect(await api.articles('filter=unread')).toEqual([]);
+  expect(await api.articles('filter=all&limit=100')).toHaveLength(36);
+});
+
+test('OPML: import with folders, export gives the same back', async ({ api, request }) => {
+  const opml = `<?xml version="1.0"?><opml version="1.0"><body>
+    <outline text="Tech" title="Tech"><outline type="rss" text="Alpha &amp; Co" xmlUrl="https://a.example/feed?x=1&amp;y=2"/><outline type="rss" title="Beta" xmlUrl="https://b.example/rss"></outline></outline>
+    <outline text="Empty"/><outline type="rss" text="Loose" xmlUrl="https://c.example/atom"/><outline type="rss" text="Bad" xmlUrl="javascript:alert(1)"/></body></opml>`;
+  const r = await request.post('/api/opml', { headers: { ...H, 'Content-Type': 'text/xml' }, data: opml });
+  expect(await r.json()).toEqual({ added: 3, skipped: 0, folders: 1 });
+  const { feeds, folders } = await api.feeds();
+  expect(folders.map((f) => f.name)).toEqual(['Tech']);
+  expect(feeds.map((f) => [f.title, f.url, f.folder_id])).toEqual([['Alpha & Co', 'https://a.example/feed?x=1&y=2', folders[0].id], ['Beta', 'https://b.example/rss', folders[0].id], ['Loose', 'https://c.example/atom', null]]);
+  expect(await (await request.post('/api/opml', { headers: { ...H, 'Content-Type': 'text/xml' }, data: opml })).json()).toEqual({ added: 0, skipped: 3, folders: 0 });
+  const out = await request.get('/api/opml', { headers: H });
+  expect(out.headers()['content-disposition']).toContain('reader.opml');
+  const x = await out.text();
+  expect(x).toContain('xmlUrl="https://a.example/feed?x=1&amp;y=2"');
+  expect(x).toMatch(/<outline text="Tech"[^>]*>\s*<outline[^>]*Alpha[^>]*>\s*<outline[^>]*Beta/);
+  expect((await request.post('/api/opml', { headers: H, data: '<opml/>' })).status()).toBe(400);
+});
+
+test('refresh writes only new articles and skips unchanged feeds (ETag)', async ({ api, site, request }) => {
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'One' }]), { etag: '"v1"' });
+  const f = await api.addFeed(site.url('/a'));
+  site.hits.length = 0;
+  let r = await (await api.post('/api/refresh', {})).json();
+  expect(r).toMatchObject({ refreshed: 1, added: 0, remaining: 0 });
+  expect(site.hits[0].headers['if-none-match']).toBe('"v1"'); // answered 304
+  site.set('/a', rss('Alpha', [{ id: '1', title: 'One' }, { id: '2', title: 'Two', age: -0.001 }]), { etag: '"v2"' });
+  r = await (await api.post('/api/refresh', { feed_id: f.id })).json();
+  expect(r).toMatchObject({ refreshed: 1, added: 1 });
+  expect(ids(await api.articles())).toEqual(['Two', 'One']);
+  r = await (await api.post('/api/refresh', {})).json();
+  expect(r.added).toBe(0);
+  expect((await api.articles('limit=100'))).toHaveLength(2);
+});
+
+test('articles older than 90 days are not stored; old read ones are removed, starred and unread stay', async ({ api, site, request }) => {
+  site.set('/a', rss('Alpha', [{ id: 'new', title: 'New' }, { id: 'old', title: 'Too old', age: 24 * 100 }, { id: 'r', title: 'Will be read', age: 24 * 60 }, { id: 's', title: 'Starred', age: 24 * 60 }, { id: 'u', title: 'Unread', age: 24 * 60 }]));
+  await api.addFeed(site.url('/a'));
+  const list = await api.articles('limit=100');
+  expect(ids(list).sort()).toEqual(['New', 'Starred', 'Unread', 'Will be read']);
+  const id = (t) => list.find((a) => a.title === t).id;
+  await api.patch('/api/articles/' + id('Will be read'), { read: true });
+  await api.patch('/api/articles/' + id('Starred'), { read: true, starred: true });
+  await api.patch('/api/articles/' + id('New'), { read: true });
+  // Make them look 91 days old (the database of this test run).
+  const dir = require('path').join(process.env.APP_TEST_PERSIST, 'v3/d1/miniflare-D1DatabaseObject');
+  const file = require('fs').readdirSync(dir).find((f) => f.endsWith('.sqlite') && f !== 'metadata.sqlite');
+  const sql = new (require('node:sqlite').DatabaseSync)(require('path').join(dir, file));
+  sql.exec(`UPDATE articles SET published = ${Date.now() - 91 * 86400000} WHERE title IN ('Will be read', 'Starred', 'Unread')`);
+  sql.close();
+  await request.get(SCHEDULED, { headers: H });
+  expect((await waitLog((l) => l.event === 'scheduled' && l.pruned === 1)).length).toBe(1);
+  expect(ids(await api.articles('limit=100')).sort()).toEqual(['New', 'Starred', 'Unread']);
+});
+
+test('a failing feed gets a mark with the reason and never blocks the others', async ({ api, site, request }) => {
+  site.set('/good', rss('Good', [{ id: '1', title: 'Fine' }]));
+  site.set('/bad', rss('Bad', [{ id: '1', title: 'Bad one' }]));
+  await api.addFeed(site.url('/good')); const bad = await api.addFeed(site.url('/bad?token=SECRETTOKEN'));
+  site.set('/bad', 'oops', { status: 500 });
+  site.set('/good', rss('Good', [{ id: '1', title: 'Fine' }, { id: '2', title: 'Fine too', age: -0.001 }]));
+  const r = await (await api.post('/api/refresh', {})).json();
+  expect(r).toMatchObject({ refreshed: 2, failed: 1, added: 1, remaining: 0 });
+  const f = (await api.feeds()).feeds.find((x) => x.id === bad.id);
+  expect(f).toMatchObject({ error: 'HTTP 500', fail_count: 1 });
+  expect(ids(await api.articles('filter=all'))).toContain('Fine too');
+  expect((await waitLog((l) => l.event === 'feed_failed' && l.feed_id === bad.id && l.reason === 'HTTP 500')).length).toBe(1);
+  expect(require('fs').readFileSync(process.env.APP_TEST_LOG, 'utf8')).not.toContain('SECRETTOKEN');
+  site.set('/bad', rss('Bad', [{ id: '1', title: 'Bad one' }]));
+  await api.post('/api/refresh', {});
+  expect((await api.feeds()).feeds.find((x) => x.id === bad.id)).toMatchObject({ error: null, fail_count: 0 });
+});
+
+test('a scheduled run handles a few feeds, oldest first', async ({ api, site, request }) => {
+  const made = [];
+  for (let i = 0; i < 7; i++) { site.set('/f' + i, rss('Feed ' + i, [{ id: 'x', title: 'Item ' + i }])); made.push(await api.addFeed(site.url('/f' + i))); }
+  for (let i = 0; i < 7; i++) site.set('/f' + i, rss('Feed ' + i, [{ id: 'x', title: 'Item ' + i }, { id: 'y', title: 'New ' + i, age: -0.001 }]));
+  site.hits.length = 0;
+  await request.get(SCHEDULED, { headers: H });
+  expect((await waitLog((l) => l.event === 'scheduled' && l.feeds === 5 && l.added === 5)).length).toBeGreaterThan(0);
+  expect(site.hits.map((h) => h.path).sort()).toEqual(['/f0', '/f1', '/f2', '/f3', '/f4']); // the five that were fetched longest ago
+  site.hits.length = 0;
+  await request.get(SCHEDULED, { headers: H });
+  await waitLog((l) => l.event === 'scheduled' && l.feeds === 5 && l.added === 2);
+  expect(site.hits.map((h) => h.path).sort()).toEqual(['/f0', '/f1', '/f2', '/f5', '/f6']);
+});
+
+test('hostile article HTML is cleaned by a strict list before it is stored', async ({ api, site }) => {
+  const evil = `<p onclick="x()">Hi <b style="color:red">there</b></p><script>window.__pwn=1</script><img src="/a.png" onerror="window.__pwn=1" srcset="x 1x">
+    <a href="javascript:alert(1)">js</a><a href=" JaVaScRiPt:alert(1)">js2</a><a href="data:text/html,<script>alert(1)</script>">data</a><a href="//evil.example/x" onmouseover="x()">proto</a>
+    <iframe src="https://evil.example"></iframe><svg onload="x()"><script>1</script></svg><math><mi>x</mi></math><form action="/x"><input name=a></form><style>*{display:none}</style>
+    <object data="x"></object><embed src="x"><video src="x" onerror="x()"></video><!-- comment --><marquee>kept text</marquee><base href="https://evil.example/"><meta http-equiv="refresh" content="0;url=https://evil.example"><link rel="stylesheet" href="x">`;
+  site.set('/e', rss('Evil', [{ id: '1', title: 'Evil <script>alert(1)</script> title', html: evil }]));
+  const f = await api.addFeed(site.url('/e'));
+  const [a] = await api.articles('feed=' + f.id);
+  const { content, title } = await api.article(a.id);
+  expect(title).not.toContain('<');
+  for (const bad of ['<script', 'onclick', 'onerror', 'onload', 'onmouseover', 'style=', 'srcset', 'javascript:', 'JaVaScRiPt', 'data:', '<iframe', '<svg', '<math', '<form', '<input', '<style', '<object', '<embed', '<video', '<!--', '<marquee', '<base', '<meta', '<link', 'window.__pwn=1']) {
+    expect(content, bad).not.toContain(bad);
+  }
+  expect(content).toContain('kept text');
+  expect(content).toContain('<b>there</b>');
+  expect(content).toContain(`src="https://127.0.0.1:8799/a.png"`);
+  expect(content).toMatch(/<a href="http:\/\/evil\.example\/x"[^>]*rel="noopener noreferrer nofollow"/);
+});
+
+test('the page has a content security policy that only allows scripts from its own files', async ({ request }) => {
+  const res = await request.get('/');
+  const csp = res.headers()['content-security-policy'];
+  expect(csp).toContain("script-src 'self';");
+  expect(csp).not.toMatch(/script-src[^;]*unsafe-/);
+  expect(csp).toContain("object-src 'none'"); expect(csp).toContain("frame-ancestors 'none'");
 });
 
 test('logs every request as structured JSON, a missing login as info, no user text', async ({ request }) => {
-  await request.post('/api/items', { headers: login(), data: { text: 'secret grocery list' } });
-  const req = await waitLog((l) => l.event === 'request' && l.method === 'POST' && l.path === '/api/items' && l.status === 201);
+  await request.post('/api/folders', { headers: login(), data: { name: 'secret grocery list' } });
+  const req = await waitLog((l) => l.event === 'request' && l.method === 'POST' && l.path === '/api/folders' && l.status === 201);
   expect(req[0]).toMatchObject({ level: 'info', message: 'request', status: 201 });
   expect(typeof req[0].ms).toBe('number');
-  await request.get('/api/items', { headers: { 'Cf-Access-Jwt-Assertion': '' } });
+  await request.get('/api/feeds', { headers: { 'Cf-Access-Jwt-Assertion': '' } });
   expect((await waitLog((l) => l.level === 'info' && l.message === 'missing login header' && l.status === 403)).length).toBeGreaterThan(0);
   const all = JSON.stringify(require('fs').readFileSync(process.env.APP_TEST_LOG, 'utf8'));
   expect(all).not.toContain('secret grocery list');

@@ -3,14 +3,14 @@
 A personal RSS reader without a paywall, for phone and desktop. Live at https://reader.kmverburg.nl. Built from the factory's app starter (`docs/app-starter.md` in the factory repo).
 
 ## Stack
-- `public/index.html`: the whole front end in one file. Vanilla JS, no framework, no build step.
-- `src/worker.js`: Cloudflare Worker. Serves `public/` and a JSON API under `/api/` (`/api/items`, `/api/me`, `/api/log`). Items are one JSON list in KV (binding `DATA`).
+- `public/index.html` (page and styles) and `public/app.js` (the app script): the whole front end. Vanilla JS, no framework, no build step. The script is a separate file so the CSP in `public/_headers` can forbid inline scripts. `public/sw.js` (service worker: shell and latest articles offline), `manifest.webmanifest` and the icons make it installable.
+- `src/worker.js`: Cloudflare Worker. Serves `public/` and a JSON API under `/api/` (`feeds`, `folders`, `articles`, `refresh`, `opml`, `me`, `log`). Feeds, folders and articles are in D1 (binding `DB`; the tables are created on first use, see `SCHEMA`). A scheduled run (cron every 30 minutes, the app's only trigger) fetches the 5 least recently fetched feeds. `src/feeds.js`: feed parsing (RSS, Atom, JSON Feed), discovery, capped downloads, article HTML cleaning. `src/opml.js`: OPML. The KV binding `DATA` is unused since version 1.
 - `src/access.js`: the Cloudflare Access login check, used for every `/api/` route.
 - Cloudflare Access sits in front of the site in production. The Worker validates the token in `Cf-Access-Jwt-Assertion` (RS256 signature, issuer, audience, expiry) using `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` from `wrangler.toml`; with those empty every `/api/` route answers 503.
 
 ## Commands
 - Install (once): `npm ci` (use `npm ci`, not `npm install`, so `package-lock.json` doesn't change), then `npx playwright install chromium`.
-- Test: `npm test`. Starts `wrangler dev` itself on port 8788 with a throwaway local KV store and a test stand-in for Cloudflare Access (no Cloudflare login), then runs the API and Chromium tests in `tests/`. Each test starts with an empty list.
+- Test: `npm test`. Starts `wrangler dev` itself on port 8788 with a throwaway local KV/D1 store and a test stand-in for Cloudflare Access (no Cloudflare login), then runs the API and Chromium tests in `tests/`. Each test starts with no feeds; tests serve feeds from a small local web server (`site` in `tests/helpers.js`) and trigger the scheduled run with `/__scheduled`.
 - Syntax check: `npm run check`
 - Build: none. Deploy happens automatically on push to `main` (`.github/workflows/deploy.yml`, job `deploy` after the `check` job).
 - Run locally: `npm run dev`, then open http://localhost:8787. It uses a local KV store (in `.wrangler/`, gitignored), needs no Cloudflare login and prints a login token (also saved in `.wrangler/dev-token`).
@@ -29,7 +29,7 @@ with sync_playwright() as p:
 The token is valid for 12 hours; restart `npm run dev` for a new one.
 
 ## Conventions
-- Keep the page in `public/index.html`; match its compact style. No new libraries or build tools unless a ticket asks.
+- Keep the front end in `public/index.html` + `public/app.js`; match their compact style. Article HTML is the one place `innerHTML` is allowed, and only through `sanitize()` (the Worker also cleans it with `cleanHtml()` before storing). No new libraries or build tools unless a ticket asks.
 - Put user text in the page with `textContent`, never `innerHTML`.
 - Every new `/api/` route goes through the Access check in `handle()` in `src/worker.js` (it already does for everything below it); add API tests for it, including the response without login.
 - A public route (outside the Cloudflare login, listed in the factory's `agents/access/public-paths.json`) reserves its whole prefix: Cloudflare applies the Access exception to everything below the path too, so making `/api/usage` public also makes `/api/usage/summary` public. Keep other routes out of that prefix. The Worker answers 404 to everything below a public route before doing anything else (`PUBLIC_ROUTES` in `src/worker.js`); add a new public route to that list, with a test.
