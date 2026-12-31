@@ -55,15 +55,16 @@ const SCHEMA = [
 ];
 // Columns added after version 1: older databases get them with ALTER TABLE (data is kept).
 async function migrate(DB) {
+  // Concurrent requests can race on the same ALTER: a "duplicate column" error means someone else added it.
+  const add = (table, col, type) => DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`).run().then(() => true, (e) => { if (!/duplicate column/i.test(String(e && e.message))) throw e; return false; });
   const cols = new Set((await DB.prepare('PRAGMA table_info(feeds)').all()).results.map((c) => c.name));
-  if (!cols.has('first_failed')) await DB.prepare('ALTER TABLE feeds ADD COLUMN first_failed INTEGER').run();
-  if (!cols.has('last_ok')) {
-    await DB.prepare('ALTER TABLE feeds ADD COLUMN last_ok INTEGER').run();
+  if (!cols.has('first_failed')) await add('feeds', 'first_failed', 'INTEGER');
+  if (!cols.has('last_ok') && await add('feeds', 'last_ok', 'INTEGER')) {
     await DB.prepare('UPDATE feeds SET last_ok = last_fetched WHERE error IS NULL AND last_fetched > 0').run();
   }
   const have = new Set((await DB.prepare("SELECT name FROM pragma_table_info('articles')").all()).results.map((r) => r.name));
   for (const [col, type] of [['categories', 'TEXT'], ['hidden_by', 'INTEGER']]) {
-    if (!have.has(col)) await DB.prepare(`ALTER TABLE articles ADD COLUMN ${col} ${type}`).run().catch((e) => { if (!/duplicate column/i.test(String(e && e.message))) throw e; });
+    if (!have.has(col)) await add('articles', col, type);
   }
   await DB.prepare('CREATE INDEX IF NOT EXISTS articles_hidden ON articles (hidden_by) WHERE hidden_by IS NOT NULL').run();
 }
