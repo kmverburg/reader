@@ -1,4 +1,4 @@
-const APP_VERSION = '3';
+const APP_VERSION = '4';
 // Browser errors go to /api/log (the Worker logs them as errors with source "client"). Only message, stack,
 // page path and app version are sent, never user data. Max 5 per page load.
 let reports = 0;
@@ -367,6 +367,7 @@ $('refresh').onclick = refresh;
 
 // ---- Dialogs
 document.querySelectorAll('dialog [data-close]').forEach((b) => { b.onclick = () => b.closest('dialog').close(); });
+document.querySelectorAll('dialog .back').forEach((b) => { b.onclick = () => b.closest('dialog').close(); });
 document.querySelectorAll('dialog form').forEach((f) => { f.onsubmit ||= (ev) => ev.preventDefault(); });
 const folderOptions = (sel, current) => {
   sel.textContent = ''; sel.append(el('option', { value: '', textContent: 'No folder' }));

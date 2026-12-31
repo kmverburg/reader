@@ -344,3 +344,31 @@ test('failing feed texts: Reddit, refused, not a feed', async ({ page, api, site
   await page.locator('#feedFail').getByRole('button', { name: 'Try again' }).click();
   await expect(page.locator('#feedFail')).toContainText('not a feed');
 });
+
+test('phone width: nothing scrolls sideways; filters are a full screen with a back button', async ({ page, api, site }) => {
+  const wide = '<p>https://example.com/' + 'a'.repeat(300) + '</p><img src="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%272000%27 height=%27100%27/%3E" width="2000"><table><tr><td>' + 'x'.repeat(400) + '</td></tr></table><pre>' + 'y'.repeat(400) + '</pre>';
+  site.set('/w.xml', rss('Wide', [{ id: '1', title: 'Sponsored ' + 'Long'.repeat(60), html: wide }, { id: '2', title: 'Real news' }]));
+  await api.addFeed(site.url('/w.xml'));
+  await page.setViewportSize({ width: 360, height: 700 });
+  const noSide = async (what) => expect(await page.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, ...[...document.querySelectorAll('#reader, #list, #items')].map((e) => e.scrollWidth)) <= innerWidth), what).toBe(true);
+  await page.goto('/');
+  await expect(page.locator('#items li')).toHaveCount(2);
+  await noSide('feed list');
+  await page.locator('#items li', { hasText: 'Sponsored' }).click();
+  await expect(page.locator('#doc h1')).toBeVisible();
+  await noSide('article');
+  await page.getByRole('button', { name: 'Filter articles like this' }).click();
+  await expect(page.locator('#dRule')).toBeVisible();
+  const box = await page.locator('#dRule').boundingBox();
+  expect([box.x, box.width]).toEqual([0, 360]);
+  await page.locator('#ruleWords').fill('sponsored');
+  await page.locator('#fRule').getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('#dRules')).toBeVisible();
+  await noSide('filters');
+  await page.locator('#dRules .back').click();
+  await expect(page.locator('#dRules')).not.toBeVisible();
+  await page.locator('#back').click();
+  await expect(page.locator('#items li')).toHaveCount(1);
+  await noSide('list after filters');
+  await page.locator('#menu').click(); await noSide('menu');
+});
