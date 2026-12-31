@@ -433,3 +433,32 @@ test.describe('article buttons while an article loads', () => {
     for (const b of btns(page)) await expect(b).toBeDisabled();
   });
 });
+
+for (const [name, size] of [['desktop', { width: 1280, height: 800 }], ['phone', { width: 390, height: 780 }]]) {
+  test(`row check button: mark three of five, undo one, failed save (${name})`, async ({ page, api, site }) => {
+    site.set('/f.xml', rss('F', [1, 2, 3, 4, 5].map((n) => ({ id: String(n), title: 'Post ' + n }))));
+    await api.addFeed(site.url('/f.xml'));
+    await page.setViewportSize(size);
+    await page.goto('/');
+    await expect(page.locator('#items li')).toHaveCount(5);
+    const row = (i) => page.locator('#items li').nth(i);
+    for (const i of [0, 1, 2]) {
+      const box = await row(i).locator('.chk').boundingBox();
+      expect(box.width).toBeGreaterThanOrEqual(44); expect(box.height).toBeGreaterThanOrEqual(44);
+      await row(i).getByRole('button', { name: 'Mark as read' }).click();
+    }
+    await expect(page.locator('#items li.read')).toHaveCount(3);
+    await expect(page.locator('#items li')).toHaveCount(5);
+    await expect(page.locator('#doc h1')).toHaveCount(0);
+    await expect.poll(async () => (await api.articles('filter=unread')).length).toBe(2);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await row(1).getByRole('button', { name: 'Mark as unread' }).click();
+    await expect(page.locator('#items li.read')).toHaveCount(2);
+    await expect.poll(async () => (await api.articles('filter=unread')).length).toBe(3);
+    await page.route('**/api/articles/*', (r) => r.request().method() === 'PATCH' ? r.fulfill({ status: 500, body: '{"error":"nope"}', contentType: 'application/json' }) : r.continue());
+    await row(4).getByRole('button', { name: 'Mark as read' }).click();
+    await expect(page.locator('#err')).not.toHaveText('');
+    await expect(row(4)).not.toHaveClass(/read/);
+    await expect(row(4).getByRole('button', { name: 'Mark as read' })).toBeVisible();
+  });
+}

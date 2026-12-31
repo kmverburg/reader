@@ -177,18 +177,46 @@ function renderList() {
     if (a.starred) b.firstChild.prepend(el('span', { className: 'star', textContent: '★ ' }));
     if (a.hidden_by) b.insertBefore(el('div', { className: 'why', textContent: 'Hidden by: ' + (ruleById(a.hidden_by) ? ruleText(ruleById(a.hidden_by)) : 'a rule that was removed') }), b.lastChild);
     b.onclick = () => { if (!swiped) open(a.id); };
-    ul.append(el('li', { className: (a.read ? 'read' : '') + (S.cur && S.cur.id === a.id ? ' sel' : ''), id: 'a' + a.id }, b));
+    const c = el('button', { type: 'button', className: 'chk', textContent: '✓' }); c.onclick = () => toggleRead(a.id);
+    ul.append(el('li', { className: (a.read ? 'read' : '') + (S.cur && S.cur.id === a.id ? ' sel' : ''), id: 'a' + a.id }, b, c));
+    markRow(a, c);
   }
   if (!S.articles.length) ul.append(el('li', { className: 'empty', textContent: S.q ? 'Nothing found.' : S.tab === 'unread' ? 'No unread articles.' : S.tab === 'starred' ? 'No starred articles.' : S.tab === 'hidden' ? 'No hidden articles.' : 'No articles.' }));
   if (S.next) { const m = el('button', { id: 'moreBtn', textContent: 'Load more' }); m.onclick = () => loadList(false); ul.append(el('li', {}, m)); }
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === S.tab)));
 }
 
+function markRow(a, c) {
+  const li = $('a' + a.id); if (!li) return;
+  c = c || li.querySelector('.chk');
+  li.classList.toggle('read', !!a.read);
+  c.setAttribute('aria-label', a.read ? 'Mark as unread' : 'Mark as read'); c.setAttribute('aria-pressed', String(!!a.read));
+}
+// The row button marks at once, updating only that row (the list is not redrawn, so focus and scroll stay), and undoes it if saving fails.
+const saving = new Map();
+function toggleRead(id) {
+  const a = S.articles.find((x) => x.id === id); if (!a) return;
+  const to = a.read ? 0 : 1;
+  const f = feedOf(a.feed_id), count = f && !a.hidden_by;
+  const apply = (v) => {
+    if (!!a.read === !!v) return;
+    a.read = v; if (S.cur && S.cur.id === id) { S.cur.read = v; $('unread').textContent = v ? 'Mark unread' : 'Mark read'; }
+    if (count) { f.unread = Math.max(0, f.unread + (v ? -1 : 1)); renderTree(); }
+    markRow(a);
+  };
+  apply(to);
+  const run = async () => {
+    try { await api('/api/articles/' + id, { method: 'PATCH', body: { read: !!to } }); }
+    catch (e) { if (!!a.read === !!to) apply(to ? 0 : 1); fail(e); }
+  };
+  saving.set(id, (saving.get(id) || Promise.resolve()).then(run));
+}
+
 // Swipe a row: right marks it read (or unread), left stars it (or removes the star).
 let sw = null, swiped = false;
 const ul = $('items');
 ul.addEventListener('touchstart', (e) => {
-  const li = e.target.closest('li[id^="a"]'); if (!li || e.touches.length !== 1) { sw = null; return; }
+  const li = e.target.closest('li[id^="a"]'); if (!li || e.touches.length !== 1 || e.target.closest('.chk')) { sw = null; return; }
   sw = { li, x: e.touches[0].clientX, y: e.touches[0].clientY, dx: 0, on: false };
 }, { passive: true });
 ul.addEventListener('touchmove', (e) => {
