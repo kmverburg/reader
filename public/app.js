@@ -208,14 +208,31 @@ const swipeEnd = () => {
 ul.addEventListener('touchend', swipeEnd); ul.addEventListener('touchcancel', swipeEnd);
 
 // ---- Reading
+// While no article is loaded, the article buttons are disabled and act on nothing.
+function lockActions(on) {
+  ['star', 'unread', 'filterLike'].forEach((i) => { $(i).disabled = on; });
+  const o = $('orig'); o.setAttribute('aria-disabled', String(on)); if (on) o.hidden = true;
+}
+let openSeq = 0;
 async function open(id) {
+  const seq = ++openSeq;
+  S.cur = null; lockActions(true);
+  document.querySelectorAll('#items li.sel').forEach((l) => l.classList.remove('sel'));
+  const li = $('a' + id); if (li) li.classList.add('sel');
+  const doc = $('doc'); doc.className = 'none'; doc.textContent = ''; doc.append(el('p', { textContent: 'Loading…' }));
+  document.body.dataset.pane = 'read';
   try {
     const a = await api('/api/articles/' + id);
-    S.cur = a; renderArticle();
+    if (seq !== openSeq) return;
+    S.cur = a; renderArticle(); lockActions(false);
     document.body.dataset.pane = 'read';
     if (!history.state || !history.state.read) history.pushState({ read: 1 }, '');
     if (!a.read) setFlags(a, { read: true });
-  } catch (e) { fail(e); }
+  } catch (e) {
+    if (seq !== openSeq) return;
+    doc.textContent = ''; doc.append(el('p', { textContent: 'Could not load this article.' }));
+    fail(e);
+  }
 }
 function renderArticle() {
   const a = S.cur, doc = $('doc');

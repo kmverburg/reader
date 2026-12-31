@@ -372,3 +372,64 @@ test('phone width: nothing scrolls sideways; filters are a full screen with a ba
   await noSide('list after filters');
   await page.locator('#menu').click(); await noSide('menu');
 });
+
+test.describe('article buttons while an article loads', () => {
+  test.use({ serviceWorkers: 'block' });
+  const btns = (page) => ['#star', '#unread', '#filterLike'].map((s) => page.locator(s));
+  const delay = async (page, ms, only) => page.route(/\/api\/articles\/\d+$/, async (route) => {
+    const id = route.request().url().split('/').pop();
+    if (!only || only(id)) await new Promise((r) => setTimeout(r, ms(id)));
+    await route.continue();
+  });
+
+  test('disabled until loaded, then act on the opened article', async ({ page, api, site }) => {
+    site.set('/l.xml', rss('Slow', [{ id: '1', title: 'First post' }, { id: '2', title: 'Second post' }]));
+    await api.addFeed(site.url('/l.xml'));
+    await page.goto('/');
+    await expect(page.locator('#items li')).toHaveCount(2);
+    for (const b of btns(page)) await expect(b).toBeDisabled();
+    await delay(page, () => 1000);
+    await page.locator('#items li', { hasText: 'First post' }).click();
+    for (const b of btns(page)) await expect(b).toBeDisabled();
+    await expect(page.locator('#doc')).toContainText('Loading');
+    await expect(page.locator('#doc h1')).toHaveText('First post');
+    for (const b of btns(page)) await expect(b).toBeEnabled();
+    // second article: buttons lock again and never act on the first
+    await page.locator('#items li', { hasText: 'Second post' }).click();
+    for (const b of btns(page)) await expect(b).toBeDisabled();
+    await expect(page.locator('#doc h1')).toHaveText('Second post');
+    await page.locator('#filterLike').click();
+    await expect(page.locator('#ruleWords')).toHaveValue('Second post');
+  });
+
+  test('two quick opens: the last one wins even if the first loads later', async ({ page, api, site }) => {
+    site.set('/q.xml', rss('Quick', [{ id: '1', title: 'Alpha post' }, { id: '2', title: 'Beta post' }]));
+    await api.addFeed(site.url('/q.xml'));
+    await page.goto('/');
+    await expect(page.locator('#items li')).toHaveCount(2);
+    const alpha = (await api.articles()).find((a) => a.title === 'Alpha post').id;
+    await delay(page, () => 1500, (id) => id === String(alpha));
+    await page.locator('#items li', { hasText: 'Alpha post' }).click();
+    await page.locator('#items li', { hasText: 'Beta post' }).click();
+    await expect(page.locator('#doc h1')).toHaveText('Beta post');
+    await page.waitForTimeout(2000);
+    await expect(page.locator('#doc h1')).toHaveText('Beta post');
+    await page.locator('#filterLike').click();
+    await expect(page.locator('#ruleWords')).toHaveValue('Beta post');
+  });
+
+  test('a failed load shows a message and the buttons stay disabled', async ({ page, api, site }) => {
+    site.set('/f.xml', rss('Fail', [{ id: '1', title: 'Good post' }, { id: '2', title: 'Bad post' }]));
+    await api.addFeed(site.url('/f.xml'));
+    await page.goto('/');
+    await expect(page.locator('#items li')).toHaveCount(2);
+    await page.locator('#items li', { hasText: 'Good post' }).click();
+    await expect(page.locator('#filterLike')).toBeEnabled();
+    const bad = (await api.articles()).find((a) => a.title === 'Bad post').id;
+    await page.route(new RegExp('/api/articles/' + bad + '$'), (r) => r.fulfill({ status: 500, body: '{"error":"boom"}', contentType: 'application/json' }));
+    await page.locator('#items li', { hasText: 'Bad post' }).click();
+    await expect(page.locator('#doc')).toContainText('Could not load');
+    await expect(page.locator('#err')).not.toHaveText('');
+    for (const b of btns(page)) await expect(b).toBeDisabled();
+  });
+});

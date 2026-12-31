@@ -16,6 +16,7 @@
   button, input, select { font: inherit; color: inherit; }
   button { padding: .4rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: transparent; cursor: pointer; }
   button:hover { background: var(--sel); }
+  button:disabled { opacity: .5; cursor: default; }
   button, .btn { white-space: nowrap; }
   .btn { display: inline-block; padding: .4rem .7rem; border: 1px solid var(--line); border-radius: .4rem; text-decoration: none; }
   .primary { background: var(--acc); border-color: var(--acc); color: var(--bg); }
@@ -152,10 +153,10 @@
     <header class="bar">
       <button id="back" class="icon" aria-label="Back">&larr;</button>
       <span class="sp"></span>
-      <button id="star" aria-pressed="false">&#9734; Star</button>
-      <button id="unread">Mark unread</button>
-      <button id="filterLike">Filter articles like this</button>
-      <a id="orig" class="btn primary" href="#" target="_blank" rel="noopener noreferrer">Open original</a>
+      <button id="star" aria-pressed="false" disabled>&#9734; Star</button>
+      <button id="unread" disabled>Mark unread</button>
+      <button id="filterLike" disabled>Filter articles like this</button>
+      <a id="orig" class="btn primary" hidden aria-disabled="true" href="#" target="_blank" rel="noopener noreferrer">Open original</a>
     </header>
     <div id="doc" class="none"><p>Select an article</p></div>
   </article>
