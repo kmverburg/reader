@@ -11,7 +11,7 @@
   :root { color-scheme: light dark; --bg: #fff; --fg: #1a1a1a; --mut: #666; --line: #e2e2e2; --sel: #f3efec; --acc: #c04a00; --err: #b00020; }
   @media (prefers-color-scheme: dark) { :root { --bg: #131313; --fg: #e6e6e6; --mut: #9a9a9a; --line: #2c2c2c; --sel: #222; --acc: #ff9f5a; --err: #ff8a80; } }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
+  html, body { height: 100%; margin: 0; max-width: 100%; overflow-x: hidden; }
   body { font: 16px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
   button, input, select { font: inherit; color: inherit; }
   button { padding: .4rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: transparent; cursor: pointer; }
@@ -24,7 +24,7 @@
   input, select { padding: .45rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--bg); min-width: 0; }
   a { color: var(--acc); }
   .icon { padding: .3rem .6rem; font-size: 1.1rem; line-height: 1.2; border: 0; }
-  #app { display: grid; grid-template-columns: 1fr; height: 100dvh; }
+  #app { display: grid; grid-template-columns: minmax(0, 1fr); height: 100dvh; max-width: 100vw; overflow-x: hidden; }
   /* sidebar: a drawer on phones */
   #nav { position: fixed; inset: 0 auto 0 0; width: min(85vw, 20rem); z-index: 5; background: var(--bg); border-right: 1px solid var(--line); transform: translateX(-102%); transition: transform .2s; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); }
   body.nav #nav { transform: none; }
@@ -42,12 +42,12 @@
   .bad { color: var(--err); }
   .navfoot { padding: .6rem; border-top: 1px solid var(--line); display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; font-size: .85rem; color: var(--mut); }
   /* list */
-  #list { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--line); }
+  #list { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--line); }
   .bar { display: flex; align-items: center; gap: .2rem; padding: .4rem .5rem; padding-top: calc(.4rem + env(safe-area-inset-top)); border-bottom: 1px solid var(--line); }
   .bar h2 { flex: 1; margin: 0 .3rem; font-size: 1.1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tools { display: flex; flex-wrap: wrap; gap: .4rem; padding: .5rem; border-bottom: 1px solid var(--line); align-items: center; }
   .tools input { flex: 1 1 8rem; }
-  .tabs { display: flex; }
+  .tabs { display: flex; flex-wrap: wrap; max-width: 100%; }
   .tabs button { border-radius: 0; }
   .tabs button:first-child { border-radius: .4rem 0 0 .4rem; }
   .tabs button:last-child { border-radius: 0 .4rem .4rem 0; }
@@ -62,9 +62,9 @@
   .addr { display: flex; gap: .4rem; }
   .addr input { flex: 1; }
   #feedSite { display: inline-block; margin-top: .3rem; font-size: .9rem; }
-  #items { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; }
+  #items { list-style: none; margin: 0; padding: 0; overflow: hidden auto; flex: 1; }
   #items li { border-bottom: 1px solid var(--line); }
-  #items li > button { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; padding: .6rem .8rem; }
+  #items li > button { display: block; white-space: normal; overflow-wrap: anywhere; width: 100%; text-align: left; border: 0; border-radius: 0; padding: .6rem .8rem; }
   #items li.sel > button { background: var(--sel); }
   #items .t { font-weight: 600; }
   #items li.read .t { font-weight: 400; color: var(--mut); }
@@ -74,16 +74,18 @@
   .empty { padding: 1.5rem; color: var(--mut); text-align: center; }
   #moreBtn { margin: .6rem; }
   /* reader */
-  #reader { display: none; position: fixed; inset: 0; background: var(--bg); overflow: auto; z-index: 3; }
+  #reader { display: none; position: fixed; inset: 0; background: var(--bg); overflow: hidden auto; z-index: 3; }
   body[data-pane="read"] #reader { display: block; }
-  #reader .bar { position: sticky; top: 0; background: var(--bg); z-index: 1; }
+  #reader .bar { flex-wrap: wrap; position: sticky; top: 0; background: var(--bg); z-index: 1; }
   #reader .bar .sp { flex: 1; }
   #doc { max-width: 42rem; margin: 0 auto; padding: .8rem 1rem 3rem; overflow-wrap: anywhere; }
   #doc h1 { font-size: 1.5rem; line-height: 1.25; margin: .5rem 0; }
   #ameta { color: var(--mut); font-size: .9rem; margin: 0 0 1rem; }
-  #content img { max-width: 100%; height: auto; }
-  #content pre { overflow: auto; background: var(--sel); padding: .6rem; border-radius: .4rem; }
-  #content table { border-collapse: collapse; display: block; overflow: auto; }
+  #content { overflow-wrap: anywhere; max-width: 100%; }
+  #content img, #content video, #content iframe, #content svg { max-width: 100%; height: auto; }
+  #content figure { margin: 1rem 0; max-width: 100%; }
+  #content pre { overflow: auto; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--sel); padding: .6rem; border-radius: .4rem; }
+  #content table { border-collapse: collapse; display: block; overflow: auto; max-width: 100%; }
   #content td, #content th { border: 1px solid var(--line); padding: .2rem .4rem; }
   #content blockquote { margin-left: 0; padding-left: 1rem; border-left: 3px solid var(--line); color: var(--mut); }
   dialog { border: 1px solid var(--line); border-radius: .6rem; background: var(--bg); color: var(--fg); width: min(92vw, 28rem); padding: 1rem; }
@@ -104,6 +106,13 @@
   dialog ol { padding-left: 1.2rem; }
   dialog ul { list-style: none; padding: 0; margin: .5rem 0 0; }
   dialog li button { width: 100%; text-align: left; margin-bottom: .3rem; }
+  dialog .back { display: none; }
+  /* phones: the filter screens fill the page instead of floating */
+  @media (max-width: 899px) {
+    #dRules, #dRule { width: 100%; max-width: none; height: 100%; max-height: none; border: 0; border-radius: 0; padding: .8rem 1rem calc(1rem + env(safe-area-inset-bottom)); padding-top: calc(.8rem + env(safe-area-inset-top)); overflow: hidden auto; }
+    #dRules::backdrop, #dRule::backdrop { background: var(--bg); }
+    dialog .back { display: block; margin-bottom: .6rem; }
+  }
   @media (min-width: 900px) {
     #app { grid-template-columns: 17rem 24rem 1fr; }
     #nav { position: static; transform: none; width: auto; z-index: 0; }
@@ -180,6 +189,7 @@
 </form></dialog>
 
 <dialog id="dRules"><form method="dialog">
+  <button type="button" class="back">&larr; Back</button>
   <h3>Filter rules</h3>
   <p class="msg">Rules apply to new articles and to the ones already stored. If rules disagree, star wins over hide.</p>
   <ul id="ruleList"></ul>
@@ -187,6 +197,7 @@
 </form></dialog>
 
 <dialog id="dRule"><form method="dialog" id="fRule">
+  <button type="button" class="back">&larr; Back</button>
   <h3 id="ruleHead">New rule</h3>
   <label for="ruleScope">Place</label><select id="ruleScope"></select>
   <label for="ruleField">Field</label><select id="ruleField"><option value="title">Title</option><option value="text">Text</option><option value="author">Author</option><option value="category">Category</option></select>
