@@ -65,8 +65,12 @@
   #feedSite { display: inline-block; margin-top: .3rem; font-size: .9rem; }
   #items { list-style: none; margin: 0; padding: 0; overflow: hidden auto; flex: 1; }
   #items li { border-bottom: 1px solid var(--line); }
-  #items li > button { display: block; white-space: normal; overflow-wrap: anywhere; width: 100%; text-align: left; border: 0; border-radius: 0; padding: .6rem .8rem; }
-  #items li.sel > button { background: var(--sel); }
+  #items li { display: flex; align-items: flex-start; }
+  #items li > button:not(.chk) { flex: 1; min-width: 0; display: block; white-space: normal; overflow-wrap: anywhere; text-align: left; border: 0; border-radius: 0; padding: .6rem .8rem; }
+  #items .chk { flex: none; width: 44px; height: 44px; padding: 0; border: 0; background: none; color: var(--mut); font-size: 1.1rem; }
+  #items li.read .chk { color: var(--acc); }
+  #items li.read { opacity: .6; }
+  #items li.sel > button:not(.chk) { background: var(--sel); }
   #items .t { font-weight: 600; }
   #items li.read .t { font-weight: 400; color: var(--mut); }
   #items .m { color: var(--mut); font-size: .82rem; }
