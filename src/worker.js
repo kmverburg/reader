@@ -1,6 +1,7 @@
 // reader: serves the page (static assets) and a JSON API backed by D1; a scheduled run fetches the feeds.
 import { checkAccess } from './access.js';
 import { FeedError, cleanHtml, discover, download, normalizeUrl, parseFeed, plain } from './feeds.js';
+import { checkEndpoint, sendPush, vapidKeys } from './push.js';
 import { MAX_OPML_FEEDS, buildOpml, parseOpml } from './opml.js';
 import { MAX_RULES, RuleError, checkRule, evaluate, matches, prepRule } from './rules.js';
 
@@ -50,6 +51,7 @@ const SCHEMA = [
   'CREATE INDEX IF NOT EXISTS articles_feed ON articles (feed_id, published)',
   'CREATE INDEX IF NOT EXISTS articles_unread ON articles (feed_id) WHERE read = 0',
   'CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)',
+  'CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, created INTEGER NOT NULL)',
   `CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY, scope TEXT NOT NULL, scope_id INTEGER, field TEXT NOT NULL, cond TEXT NOT NULL, words TEXT NOT NULL,
     whole_word INTEGER NOT NULL DEFAULT 0, action TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL)`,
 ];
@@ -61,6 +63,12 @@ async function migrate(DB) {
   if (!cols.has('first_failed')) await add('feeds', 'first_failed', 'INTEGER');
   if (!cols.has('last_ok') && await add('feeds', 'last_ok', 'INTEGER')) {
     await DB.prepare('UPDATE feeds SET last_ok = last_fetched WHERE error IS NULL AND last_fetched > 0').run();
+  }
+  // Notifications: notify = instant|daily|weekly|monthly|off; notified_id = newest article already covered by a notification
+  // (or skipped); notified_at = time of the last one. Feeds that exist now start after their newest article (no flood).
+  if (!cols.has('notify') && await add('feeds', 'notify', "TEXT NOT NULL DEFAULT 'instant'")) {
+    await add('feeds', 'notified_id', 'INTEGER'); await add('feeds', 'notified_at', 'INTEGER');
+    await DB.prepare('UPDATE feeds SET notified_id = COALESCE((SELECT MAX(id) FROM articles WHERE feed_id = feeds.id), 0), notified_at = ?').bind(Date.now()).run();
   }
   const have = new Set((await DB.prepare("SELECT name FROM pragma_table_info('articles')").all()).results.map((r) => r.name));
   for (const [col, type] of [['categories', 'TEXT'], ['hidden_by', 'INTEGER']]) {
@@ -107,6 +115,7 @@ async function refreshFeed(env, feed) {
     }
     const parsed = parseFeed(r.text);
     const added = await storeItems(D, feed, parsed, now);
+    if (feed.notified_id == null) await baseline(D, 'id = ?', feed.id, now); // first fetch (OPML import): the backlog is not news
     await D.prepare(`UPDATE feeds SET last_fetched = ?, last_ok = ?, first_failed = NULL, etag = ?, last_modified = ?, error = NULL, fail_count = 0,
       title = CASE WHEN title = '' THEN ? ELSE title END, site_url = CASE WHEN site_url = '' THEN ? ELSE site_url END WHERE id = ?`)
       .bind(now, now, r.res.headers.get('etag'), r.res.headers.get('last-modified'), parsed.title || new URL(feed.url).hostname, parsed.site, feed.id).run();
@@ -147,7 +156,56 @@ async function storeItems(D, feed, parsed, now) {
 
 const loadRules = async (D) => (await D.prepare('SELECT * FROM rules ORDER BY id').all()).results.map(prepRule);
 
-const feedRow = (r) => ({ id: r.id, url: r.url, title: r.title, site_url: r.site_url, folder_id: r.folder_id, error: r.error, fail_count: r.fail_count, first_failed: r.first_failed, last_ok: r.last_ok, last_fetched: r.last_fetched });
+// ---- Notifications. `NOTIFY` is the minimum time between two notifications of a feed (0: every new article).
+const NOTIFY = { instant: 0, daily: DAY, weekly: 7 * DAY, monthly: 30 * DAY, off: Infinity };
+const baseline = (D, where, arg, now) => D.prepare(`UPDATE feeds SET notified_id = COALESCE((SELECT MAX(id) FROM articles WHERE feed_id = feeds.id), 0), notified_at = ? WHERE ${where}`).bind(now, arg).run();
+
+// Feeds with new, visible, unread articles since their last notification whose frequency allows one now: one push for all.
+// Off feeds and feeds without push devices only move their marker on. Empty pushes go to every stored device.
+async function notify(env, D, now) {
+  await D.prepare("UPDATE feeds SET notified_id = COALESCE((SELECT MAX(id) FROM articles WHERE feed_id = feeds.id), 0) WHERE notify = 'off'").run();
+  const rows = (await D.prepare(`SELECT f.id, f.title, f.notify, f.notified_at, COUNT(a.id) AS n FROM feeds f JOIN articles a ON a.feed_id = f.id
+    WHERE f.notify != 'off' AND a.id > COALESCE(f.notified_id, 0) AND a.read = 0 AND a.hidden_by IS NULL GROUP BY f.id`).all()).results
+    .filter((f) => now - (f.notified_at || 0) >= (NOTIFY[f.notify] ?? 0));
+  if (!rows.length) return { feeds: 0, sent: 0 };
+  const total = rows.reduce((n, f) => n + f.n, 0), titles = rows.slice(0, 3).map((f) => f.title || 'a feed').join(', ') + (rows.length > 3 ? ' and ' + (rows.length - 3) + ' more' : '');
+  await D.batch([
+    D.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('notice', ?)").bind(JSON.stringify({ title: total === 1 ? 'New article' : total + ' new articles', body: titles, at: now })),
+    ...rows.map((f) => D.prepare('UPDATE feeds SET notified_id = (SELECT MAX(id) FROM articles WHERE feed_id = ?), notified_at = ? WHERE id = ?').bind(f.id, now, f.id)),
+  ]);
+  const subs = (await D.prepare('SELECT endpoint FROM push_subs').all()).results, keys = subs.length ? await vapidKeys(D) : null;
+  let sent = 0;
+  for (const s of subs) {
+    const r = await sendPush(keys, s.endpoint);
+    if (r === 'ok') sent++; else if (r === 'gone') await D.prepare('DELETE FROM push_subs WHERE endpoint = ?').bind(s.endpoint).run();
+    else log('warn', 'push failed', 'push', 0, { event: 'push_failed' });
+  }
+  return { feeds: rows.length, sent };
+}
+
+// GET /api/push/key: the public VAPID key. POST/DELETE /api/push/subscribe {endpoint}: this device (un)subscribes.
+// GET /api/push/latest: what the last notification said (the push itself carries no text).
+async function pushApi(req, D, route) {
+  if (route === '/api/push/key' && req.method === 'GET') return json({ key: (await vapidKeys(D)).pub });
+  if (route === '/api/push/latest' && req.method === 'GET') {
+    const r = await D.prepare("SELECT v FROM meta WHERE k = 'notice'").first();
+    return json(r ? JSON.parse(r.v) : { title: 'Reader', body: 'New articles' });
+  }
+  if (route === '/api/push/subscribe') {
+    if (req.method !== 'POST' && req.method !== 'DELETE') return new Response('Method not allowed', { status: 405 });
+    const endpoint = checkEndpoint((await jsonBody(req)).endpoint);
+    if (!endpoint) throw new HttpError(400, 'bad endpoint');
+    if (req.method === 'DELETE') await D.prepare('DELETE FROM push_subs WHERE endpoint = ?').bind(endpoint).run();
+    else {
+      if ((await D.prepare('SELECT COUNT(*) AS n FROM push_subs').first()).n >= 20) throw new HttpError(400, 'too many devices');
+      await D.prepare('INSERT OR IGNORE INTO push_subs (endpoint, created) VALUES (?, ?)').bind(endpoint, Date.now()).run();
+    }
+    return json({ ok: true });
+  }
+  return null;
+}
+
+const feedRow = (r) => ({ id: r.id, url: r.url, title: r.title, site_url: r.site_url, folder_id: r.folder_id, error: r.error, fail_count: r.fail_count, first_failed: r.first_failed, last_ok: r.last_ok, last_fetched: r.last_fetched, notify: r.notify || 'instant' });
 
 // Moves a feed to a new address after testing it. Name, folder, articles, read marks and stars stay. If the new
 // address fails, nothing is saved and the reason goes back to the user. The addresses are never logged.
@@ -174,7 +232,7 @@ async function feedsApi(req, D, route, env) {
   if (route === '/api/feeds') {
     if (req.method === 'GET') {
       const [f, fo, u] = await D.batch([
-        D.prepare('SELECT id, url, title, site_url, folder_id, error, fail_count, first_failed, last_ok, last_fetched FROM feeds ORDER BY title COLLATE NOCASE'),
+        D.prepare('SELECT id, url, title, site_url, folder_id, error, fail_count, first_failed, last_ok, last_fetched, notify FROM feeds ORDER BY title COLLATE NOCASE'),
         D.prepare('SELECT id, name FROM folders ORDER BY name COLLATE NOCASE'),
         D.prepare('SELECT feed_id, COUNT(*) AS n FROM articles WHERE read = 0 AND hidden_by IS NULL GROUP BY feed_id'),
       ]);
@@ -200,7 +258,8 @@ async function feedsApi(req, D, route, env) {
         .bind(url, parsed.title || new URL(url).hostname, parsed.site, folder, dl.res.headers.get('etag'), dl.res.headers.get('last-modified'), now, now, now).run();
       const feed = { id: r.meta.last_row_id, url, title: parsed.title || new URL(url).hostname, site_url: parsed.site, folder_id: folder, error: null, fail_count: 0 };
       await storeItems(D, feed, parsed, now);
-      return json({ ...feed, unread: (await D.prepare('SELECT COUNT(*) AS n FROM articles WHERE feed_id = ? AND read = 0 AND hidden_by IS NULL').bind(feed.id).first()).n }, 201);
+      await baseline(D, 'id = ?', feed.id, now);
+      return json({ ...feed, notify: 'instant', unread: (await D.prepare('SELECT COUNT(*) AS n FROM articles WHERE feed_id = ? AND read = 0 AND hidden_by IS NULL').bind(feed.id).first()).n }, 201);
     }
     return new Response('Method not allowed', { status: 405 });
   }
@@ -218,7 +277,12 @@ async function feedsApi(req, D, route, env) {
     if (!cur) throw new HttpError(404, 'not found');
     if ('title' in b) name(b.title, 'title');
     if ('folder_id' in b && b.folder_id !== null && !(await D.prepare('SELECT 1 FROM folders WHERE id = ?').bind(Number(b.folder_id)).first())) throw new HttpError(400, 'unknown folder');
+    if ('notify' in b && !Object.hasOwn(NOTIFY, b.notify)) throw new HttpError(400, 'notify must be instant, daily, weekly, monthly or off');
     if ('url' in b) await changeAddress(D, cur, b.url);
+    if ('notify' in b && b.notify !== (cur.notify || 'instant')) {
+      await D.prepare('UPDATE feeds SET notify = ? WHERE id = ?').bind(b.notify, id).run();
+      await baseline(D, 'id = ?', id, Date.now()); // a new setting only covers articles that arrive after it
+    }
     if ('title' in b) await D.prepare('UPDATE feeds SET title = ? WHERE id = ?').bind(name(b.title, 'title'), id).run();
     if ('folder_id' in b) {
       if (b.folder_id !== null && !(await D.prepare('SELECT 1 FROM folders WHERE id = ?').bind(Number(b.folder_id)).first())) throw new HttpError(400, 'unknown folder');
@@ -438,7 +502,8 @@ async function scheduled(env) {
   const feeds = (await D.prepare('SELECT * FROM feeds WHERE fail_count < 3 OR last_fetched < ? ORDER BY last_fetched LIMIT ?').bind(now - 6 * 3600000, FEEDS_PER_RUN).all()).results;
   const res = await Promise.all(feeds.map((f) => refreshFeed(env, f)));
   const pruned = await prune(D, now);
-  log('info', 'scheduled run', 'scheduled', 200, { event: 'scheduled', feeds: feeds.length, added: res.reduce((n, r) => n + r.added, 0), failed: res.filter((r) => !r.ok).length, pruned });
+  const n = await notify(env, D, Date.now());
+  log('info', 'scheduled run', 'scheduled', 200, { event: 'scheduled', notified_feeds: n.feeds, pushed: n.sent, feeds: feeds.length, added: res.reduce((n, r) => n + r.added, 0), failed: res.filter((r) => !r.ok).length, pruned });
 }
 
 async function app(req, env, route) {
@@ -449,6 +514,7 @@ async function app(req, env, route) {
   else if (route.startsWith('/api/folders')) r = await foldersApi(req, D, route);
   else if (route.startsWith('/api/articles')) r = await articlesApi(req, D, route, url);
   else if (route.startsWith('/api/rules')) r = await rulesApi(req, D, route);
+  else if (route.startsWith('/api/push/')) r = await pushApi(req, D, route);
   else if (route === '/api/refresh') r = await refreshApi(req, env, D);
   else if (route === '/api/opml') r = await opmlApi(req, D);
   return r || json({ error: 'not found' }, 404);

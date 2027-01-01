@@ -37,3 +37,16 @@ addEventListener('fetch', (e) => {
   if (u.pathname.startsWith('/api/')) { if (CACHED_API.test(u.pathname)) e.respondWith(networkFirst(req, DATA)); return; }
   e.respondWith(networkFirst(req, SHELL, req.mode === 'navigate' ? '/' : undefined));
 });
+
+// Web Push: the push has no text. Ask the server what the last notification said; fall back to a plain message.
+addEventListener('push', (e) => {
+  e.waitUntil((async () => {
+    let n = { title: 'Reader', body: 'New articles' };
+    try { const r = await fetch('/api/push/latest', { cache: 'no-store' }); if (r.ok) n = await r.json(); } catch {}
+    await registration.showNotification(String(n.title || 'Reader'), { body: String(n.body || ''), icon: '/icon-192.png', tag: 'reader-new', renotify: true });
+  })());
+});
+addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil(clients.matchAll({ type: 'window', includeUncontrolled: true }).then((cs) => cs.length ? cs[0].focus() : clients.openWindow('/')));
+});

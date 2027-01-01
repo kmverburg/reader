@@ -1,4 +1,4 @@
-const APP_VERSION = '4';
+const APP_VERSION = '5';
 // Browser errors go to /api/log (the Worker logs them as errors with source "client"). Only message, stack,
 // page path and app version are sent, never user data. Max 5 per page load.
 let reports = 0;
@@ -468,7 +468,7 @@ function takeShare() {
 
 function openFeed(focusUrl) {
   const f = feedOf(S.view.id);
-  $('feedTitle').value = f.title; folderOptions($('feedFolder'), f.folder_id); $('feedUrl').value = f.url; $('feedChoices').textContent = ''; $('feedCopy').textContent = 'Copy';
+  $('feedTitle').value = f.title; folderOptions($('feedFolder'), f.folder_id); $('feedUrl').value = f.url; $('feedNotify').value = f.notify || 'instant'; $('feedChoices').textContent = ''; $('feedCopy').textContent = 'Copy';
   const site = f.site_url && safeUrl(f.site_url);
   $('feedSite').hidden = !(site && site.protocol !== 'mailto:'); if (!$('feedSite').hidden) $('feedSite').href = site.href;
   $('feedMsg').textContent = f.error ? 'Last fetch failed: ' + f.error : ''; $('feedMsg').className = 'msg' + (f.error ? ' bad' : '');
@@ -487,7 +487,7 @@ $('fFeed').onsubmit = async (ev) => {
   const f = feedOf(S.view.id), msg = $('feedMsg'), choices = $('feedChoices'), url = $('feedUrl').value.trim();
   choices.textContent = ''; msg.className = 'msg';
   const save = async (u) => {
-    await api('/api/feeds/' + f.id, { method: 'PATCH', body: { title: $('feedTitle').value, folder_id: folderVal($('feedFolder')), ...(u ? { url: u } : {}) } });
+    await api('/api/feeds/' + f.id, { method: 'PATCH', body: { title: $('feedTitle').value, folder_id: folderVal($('feedFolder')), notify: $('feedNotify').value, ...(u ? { url: u } : {}) } });
     const moved = f.folder_id !== folderVal($('feedFolder')) && S.rules.length;
     $('dFeed').close(); await loadFeeds(); if (u) await loadList(true); if (moved) await applyRules();
   };
@@ -589,6 +589,29 @@ $('extDl').onclick = async () => {
   } catch (e) { $('extVer').className = 'msg bad'; $('extVer').textContent = e.message || 'Download failed'; }
 };
 if (location.hash === '#extension') setTimeout(openExt, 0);
+
+// ---- Device notifications: this device subscribes to Web Push; the server pushes when feeds (per their setting) have new articles.
+const pushOk = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const b64bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+async function pushState() {
+  const reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription();
+  $('pushBtn').textContent = 'Notifications: ' + (sub && Notification.permission === 'granted' ? 'on' : 'off'); $('pushBtn').dataset.on = sub ? '1' : '';
+  return { reg, sub };
+}
+$('pushBtn').onclick = async () => {
+  try {
+    const { reg, sub } = await pushState();
+    if (sub) { await api('/api/push/subscribe', { method: 'DELETE', body: { endpoint: sub.endpoint } }); await sub.unsubscribe(); }
+    else {
+      if (await Notification.requestPermission() !== 'granted') { say('Notifications are blocked for this site in the browser settings.'); return pushState(); }
+      const { key } = await api('/api/push/key');
+      const s = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64bytes(key) });
+      await api('/api/push/subscribe', { method: 'POST', body: { endpoint: s.endpoint } });
+    }
+    await pushState();
+  } catch (e) { fail(e); }
+};
+if (pushOk) { $('pushBtn').hidden = false; pushState().catch(() => {}); }
 
 // ---- Start
 async function init() {

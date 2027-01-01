@@ -2,7 +2,7 @@ const { test, expect, login, waitLog, logs, BASE, rss, atom, jsonfeed } = requir
 
 test('every API route refuses a request without login', async ({ playwright, baseURL }) => {
   const anon = await playwright.request.newContext({ baseURL, extraHTTPHeaders: { 'Cf-Access-Jwt-Assertion': '' } });
-  for (const [m, p] of [['get', '/api/feeds'], ['post', '/api/feeds'], ['post', '/api/feeds/discover'], ['patch', '/api/feeds/1'], ['delete', '/api/feeds/1'], ['post', '/api/folders'], ['patch', '/api/folders/1'], ['delete', '/api/folders/1'], ['get', '/api/articles'], ['get', '/api/articles/1'], ['patch', '/api/articles/1'], ['post', '/api/articles/read'], ['get', '/api/rules'], ['post', '/api/rules'], ['patch', '/api/rules/1'], ['delete', '/api/rules/1'], ['post', '/api/rules/preview'], ['post', '/api/rules/apply'], ['post', '/api/refresh'], ['get', '/api/opml'], ['post', '/api/opml'], ['get', '/api/me'], ['post', '/api/log'], ['get', '/api/nothing']]) {
+  for (const [m, p] of [['get', '/api/push/key'], ['get', '/api/push/latest'], ['post', '/api/push/subscribe'], ['delete', '/api/push/subscribe'], ['get', '/api/feeds'], ['post', '/api/feeds'], ['post', '/api/feeds/discover'], ['patch', '/api/feeds/1'], ['delete', '/api/feeds/1'], ['post', '/api/folders'], ['patch', '/api/folders/1'], ['delete', '/api/folders/1'], ['get', '/api/articles'], ['get', '/api/articles/1'], ['patch', '/api/articles/1'], ['post', '/api/articles/read'], ['get', '/api/rules'], ['post', '/api/rules'], ['patch', '/api/rules/1'], ['delete', '/api/rules/1'], ['post', '/api/rules/preview'], ['post', '/api/rules/apply'], ['post', '/api/refresh'], ['get', '/api/opml'], ['post', '/api/opml'], ['get', '/api/me'], ['post', '/api/log'], ['get', '/api/nothing']]) {
     expect((await anon[m](p)).status(), `${m} ${p}`).toBe(403);
   }
 });
@@ -531,4 +531,71 @@ test('rules: old databases get the new columns and keep their articles', async (
   const f = await setup(api, site);
   expect((await titles(api)).length).toBe(4);                        // hidden_by NULL (as in rows from before this version) counts as not hidden
   expect((await api.feeds()).feeds.find((x) => x.id === f.id).unread).toBe(4);
+});
+
+// ---- Device notifications
+const pushHits = (site) => site.hits.filter((h) => h.path === '/push');
+const run = async (request) => { // one scheduled run, waited for through its log line
+  const n = logs().filter((l) => l.event === 'scheduled').length;
+  await request.get(SCHEDULED, { headers: H });
+  for (const t = Date.now(); Date.now() - t < 8000 && logs().filter((l) => l.event === 'scheduled').length <= n;) await new Promise((r) => setTimeout(r, 100));
+};
+const DB = '/api/push/subscribe';
+
+test('push: key, subscribe and reject bad endpoints', async ({ api, request }) => {
+  const { key } = await api.get('/api/push/key');
+  expect(Buffer.from(key, 'base64url').length).toBe(65);
+  expect((await api.get('/api/push/key')).key).toBe(key); // stays the same
+  expect((await api.post(DB, { endpoint: 'ftp://x/y' })).status()).toBe(400);
+  expect((await api.post(DB, { endpoint: 'http://example.com/y' })).status()).toBe(400);
+  expect((await api.post(DB, {})).status()).toBe(400);
+});
+
+test('notify setting: instant by default, saved, validated', async ({ api, site }) => {
+  site.set('/n', rss('N', [{ id: 'n1', title: 'One' }]));
+  const f = await api.addFeed(site.url('/n'));
+  expect(f.notify).toBe('instant');
+  expect((await api.feeds()).feeds[0].notify).toBe('instant');
+  for (const v of ['daily', 'weekly', 'monthly', 'off', 'instant']) {
+    expect((await api.patch('/api/feeds/' + f.id, { notify: v })).status()).toBe(200);
+    expect((await api.feeds()).feeds[0].notify).toBe(v);
+  }
+  expect((await api.patch('/api/feeds/' + f.id, { notify: 'hourly' })).status()).toBe(400);
+});
+
+test('instant feed pushes once for a new article; the list shows it either way', async ({ api, site, request }) => {
+  site.set('/i', rss('I', [{ id: 'i1', title: 'Old' }]));
+  const f = await api.addFeed(site.url('/i'));
+  expect((await api.post(DB, { endpoint: site.url('/push') })).status()).toBe(200);
+  try {
+    await run(request);
+    expect(pushHits(site).length).toBe(0); // the article that was there when the feed was added is not news
+    site.set('/i', rss('I', [{ id: 'i1', title: 'Old' }, { id: 'i2', title: 'Fresh' }]));
+    await run(request);
+    expect(pushHits(site).length).toBe(1);
+    expect(pushHits(site)[0].headers.authorization).toMatch(/^vapid t=[\w-]+\.[\w-]+\.[\w-]+, k=/);
+    expect(await api.get('/api/push/latest')).toMatchObject({ title: 'New article', body: 'I' });
+    await run(request);
+    expect(pushHits(site).length).toBe(1); // nothing new: no second push
+  } finally { await (await request.delete(DB, { headers: H, data: { endpoint: site.url('/push') } })).text(); }
+  expect(ids(await api.articles('feed=' + f.id))).toEqual(['Fresh', 'Old']);
+});
+
+test('off sends nothing, weekly waits for its period, and all posts stay visible', async ({ api, site, request }) => {
+  site.set('/o', rss('O', [{ id: 'o1', title: 'Old' }]));
+  const f = await api.addFeed(site.url('/o'));
+  await api.post(DB, { endpoint: site.url('/push') });
+  try {
+    await api.patch('/api/feeds/' + f.id, { notify: 'off' });
+    site.set('/o', rss('O', [{ id: 'o1', title: 'Old' }, { id: 'o2', title: 'Two' }]));
+    await run(request);
+    await api.patch('/api/feeds/' + f.id, { notify: 'instant' });
+    await run(request);
+    expect(pushHits(site).length).toBe(0); // what arrived while off is not notified later
+    await api.patch('/api/feeds/' + f.id, { notify: 'weekly' });
+    site.set('/o', rss('O', [{ id: 'o1', title: 'Old' }, { id: 'o2', title: 'Two' }, { id: 'o3', title: 'Three' }]));
+    await run(request);
+    expect(pushHits(site).length).toBe(0); // the week has not passed since the setting was made
+    expect(ids(await api.articles('feed=' + f.id))).toEqual(['Three', 'Two', 'Old']);
+  } finally { await request.delete(DB, { headers: H, data: { endpoint: site.url('/push') } }); }
 });
