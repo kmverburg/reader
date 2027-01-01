@@ -478,3 +478,50 @@ test('feed dialog: notifications default to instant and the choice is saved', as
   await expect(page.locator('#feedNotify')).toHaveValue('weekly');
   await expect(page.locator('#items li')).toHaveCount(1); // posts show whatever the setting is
 });
+
+test('switching sections shows the list at once, even when the server is slow', async ({ page, api, site }) => {
+  site.set('/sw1', rss('Switch', [{ id: '1', title: 'Read one' }, { id: '2', title: 'Unread two' }]));
+  const f = await api.addFeed(site.url('/sw1'));
+  await page.request.post('/api/refresh', { headers: H, data: {} });
+  const [a] = (await api.articles('filter=all')).filter((x) => x.title === 'Read one');
+  await api.patch('/api/articles/' + a.id, { read: true });
+  await page.goto('/');
+  await expect(page.locator('#items li')).toHaveCount(1);
+  await page.getByRole('button', { name: 'All', exact: true }).click();
+  await expect(page.locator('#items li')).toHaveCount(2);
+  await page.route('**/api/articles?*', async (r) => { await new Promise((ok) => setTimeout(ok, 1500)); r.continue(); });
+  const t = Date.now();
+  await page.getByRole('button', { name: 'Unread', exact: true }).click(); // fetched before: shown at once
+  await expect(page.locator('#items li')).toHaveCount(1, { timeout: 500 });
+  await page.getByRole('button', { name: 'Starred', exact: true }).click(); // not fetched before: says Loading
+  await expect(page.locator('#items')).toContainText('Loading', { timeout: 500 });
+  expect(Date.now() - t).toBeLessThan(1400);
+  await expect(page.locator('#items')).toContainText('No starred articles');
+});
+
+test('notifications button flips at once and goes back with a message when saving fails', async ({ page, api }) => {
+  await page.addInitScript(() => {
+    let sub = null;
+    Object.defineProperty(Notification, 'permission', { get: () => 'granted' });
+    PushManager.prototype.getSubscription = async () => sub;
+    PushManager.prototype.subscribe = async () => (sub = { endpoint: 'https://push.example.com/x', unsubscribe: async () => { sub = null; } });
+  });
+  let fail = false;
+  await page.route('**/api/push/subscribe', async (r) => {
+    await new Promise((ok) => setTimeout(ok, 1500));
+    if (fail) r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"server error"}' }); else r.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
+  });
+  await page.route('**/api/push/key', (r) => r.continue());
+  await page.goto('/');
+  const b = page.locator('#pushBtn');
+  await expect(b).toHaveText('Notifications: off');
+  await b.click();
+  await expect(b).toHaveText('Notifications: on', { timeout: 500 });
+  await expect(b).toHaveText('Notifications: on');
+  await page.waitForTimeout(1700);
+  fail = true;
+  await b.click();
+  await expect(b).toHaveText('Notifications: off', { timeout: 500 });
+  await expect(page.locator('#err')).toContainText('Could not turn off notifications', { timeout: 5000 });
+  await expect(b).toHaveText('Notifications: on');
+});
