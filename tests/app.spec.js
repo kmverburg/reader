@@ -462,3 +462,19 @@ for (const [name, size] of [['desktop', { width: 1280, height: 800 }], ['phone',
     await expect(row(4).getByRole('button', { name: 'Mark as read' })).toBeVisible();
   });
 }
+
+test('feed dialog: notifications default to instant and the choice is saved', async ({ page, api, site }) => {
+  site.set('/nt', rss('Notif', [{ id: '1', title: 'N1' }]));
+  await api.addFeed(site.url('/nt'));
+  await page.goto('/');
+  await feedRow(page, 'Notif').click();
+  await page.getByRole('button', { name: 'Feed options' }).click();
+  await expect(page.locator('#feedNotify')).toHaveValue('instant');
+  await page.locator('#feedNotify').selectOption('weekly');
+  await page.locator('#dFeed').getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('#dFeed')).not.toBeVisible();
+  expect((await api.feeds()).feeds[0].notify).toBe('weekly');
+  await page.getByRole('button', { name: 'Feed options' }).click();
+  await expect(page.locator('#feedNotify')).toHaveValue('weekly');
+  await expect(page.locator('#items li')).toHaveCount(1); // posts show whatever the setting is
+});

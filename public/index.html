@@ -132,7 +132,7 @@
   <aside id="nav" aria-label="Feeds">
     <div class="navhead"><strong>reader</strong><button id="addFolder" title="New folder">+ Folder</button><button id="addBtn" class="primary">+ Feed</button></div>
     <nav id="tree"></nav>
-    <div class="navfoot"><button id="rulesBtn">Filter rules</button><button id="opmlBtn">Import / export</button><button id="extBtn">Brave extension</button><span id="who"></span></div>
+    <div class="navfoot"><button id="rulesBtn">Filter rules</button><button id="opmlBtn">Import / export</button><button id="extBtn">Brave extension</button><button id="pushBtn" hidden>Notifications: off</button><span id="who"></span></div>
   </aside>
   <div id="scrim"></div>
   <section id="list" aria-label="Articles">
@@ -179,6 +179,8 @@
   <h3>Feed</h3>
   <label for="feedTitle">Name</label><input id="feedTitle" required maxlength="100">
   <label for="feedFolder">Folder</label><select id="feedFolder"></select>
+  <label for="feedNotify">Notifications</label>
+  <select id="feedNotify"><option value="instant">Instant</option><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="off">Off</option></select>
   <label for="feedUrl">Address</label>
   <div class="addr"><input id="feedUrl" type="text" autocomplete="off" spellcheck="false" maxlength="2000"><button type="button" id="feedCopy">Copy</button></div>
   <a id="feedSite" href="#" target="_blank" rel="noopener noreferrer" hidden>Open the website</a>
