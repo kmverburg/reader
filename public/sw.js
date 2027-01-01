@@ -15,13 +15,17 @@ async function trim(cache, re, max) {
   const keys = (await cache.keys()).filter((r) => { const u = new URL(r.url); return re.test(u.pathname + u.search); });
   for (const r of keys.slice(0, Math.max(0, keys.length - max))) await cache.delete(r);
 }
-async function networkFirst(req, cacheName, fallbackKey) {
+async function networkFirst(e, req, cacheName, fallbackKey) {
   const cache = await caches.open(cacheName);
   try {
     const res = await fetch(req);
     if (res.ok) {
-      await cache.put(fallbackKey || req, res.clone());
-      if (cacheName === DATA) { await trim(cache, /^\/api\/articles\/\d+$/, 80); await trim(cache, /^\/api\/articles\?/, 20); }
+      // Saving the copy happens after the answer is handed to the page, so it does not delay it.
+      const copy = res.clone();
+      e.waitUntil((async () => {
+        await cache.put(fallbackKey || req, copy);
+        if (cacheName === DATA) { await trim(cache, /^\/api\/articles\/\d+$/, 80); await trim(cache, /^\/api\/articles\?/, 20); }
+      })().catch(() => {}));
     }
     return res;
   } catch (err) {
@@ -34,8 +38,8 @@ async function networkFirst(req, cacheName, fallbackKey) {
 addEventListener('fetch', (e) => {
   const req = e.request, u = new URL(req.url);
   if (req.method !== 'GET' || u.origin !== location.origin) return;
-  if (u.pathname.startsWith('/api/')) { if (CACHED_API.test(u.pathname)) e.respondWith(networkFirst(req, DATA)); return; }
-  e.respondWith(networkFirst(req, SHELL, req.mode === 'navigate' ? '/' : undefined));
+  if (u.pathname.startsWith('/api/')) { if (CACHED_API.test(u.pathname)) e.respondWith(networkFirst(e, req, DATA)); return; }
+  e.respondWith(networkFirst(e, req, SHELL, req.mode === 'navigate' ? '/' : undefined));
 });
 
 // Web Push: the push has no text. Ask the server what the last notification said; fall back to a plain message.

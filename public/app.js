@@ -15,7 +15,7 @@ addEventListener('unhandledrejection', (ev) => report(ev.reason));
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; }; // text goes in via textContent
-const S = { feeds: [], folders: [], view: { type: 'all' }, tab: 'unread', q: '', articles: [], rules: [], next: null, cur: null, seq: 0, prefetched: new Set() };
+const S = { feeds: [], folders: [], view: { type: 'all' }, tab: 'unread', q: '', articles: [], rules: [], next: null, cur: null, seq: 0, prefetched: new Set(), cache: new Map(), loading: false };
 
 class ApiError extends Error {}
 async function api(path, opts = {}) {
@@ -145,7 +145,9 @@ function select(view) {
 // ---- Article list
 async function loadList(reset) {
   const seq = ++S.seq;
-  if (reset) { S.articles = []; S.next = null; }
+  // A section switch shows what was fetched last time for it at once (then refreshes it), or "Loading..." while the first fetch runs.
+  const key = S.view.type + (S.view.id || '') + '|' + S.tab, hit = reset && !S.q && S.cache.get(key);
+  if (reset) { S.articles = hit ? hit.articles.slice() : []; S.next = hit ? hit.next : null; S.loading = !hit; renderList(); }
   const p = new URLSearchParams({ filter: S.q && S.tab === 'unread' ? 'all' : S.tab });
   if (S.view.type !== 'all') p.set(S.view.type, S.view.id);
   if (S.q) p.set('q', S.q);
@@ -153,11 +155,13 @@ async function loadList(reset) {
   try {
     const d = await api('/api/articles?' + p);
     if (seq !== S.seq) return;
-    say('');
+    say(''); S.loading = false;
+    if (reset) S.articles = [];
     S.articles.push(...d.articles); S.next = d.next;
+    if (!S.q && !p.has('before')) S.cache.set(key, { articles: d.articles.slice(), next: d.next });
     renderList();
     prefetch(d.articles.slice(0, 15));
-  } catch (e) { if (seq === S.seq) { if (reset) renderList(); fail(e); } }
+  } catch (e) { if (seq === S.seq) { S.loading = false; if (reset && !hit) renderList(); fail(e); } }
 }
 // The first articles are fetched ahead, so the service worker keeps them readable offline.
 async function prefetch(list) {
@@ -181,7 +185,7 @@ function renderList() {
     ul.append(el('li', { className: (a.read ? 'read' : '') + (S.cur && S.cur.id === a.id ? ' sel' : ''), id: 'a' + a.id }, b, c));
     markRow(a, c);
   }
-  if (!S.articles.length) ul.append(el('li', { className: 'empty', textContent: S.q ? 'Nothing found.' : S.tab === 'unread' ? 'No unread articles.' : S.tab === 'starred' ? 'No starred articles.' : S.tab === 'hidden' ? 'No hidden articles.' : 'No articles.' }));
+  if (!S.articles.length) ul.append(el('li', { className: 'empty', textContent: S.loading ? 'Loading…' : S.q ? 'Nothing found.' : S.tab === 'unread' ? 'No unread articles.' : S.tab === 'starred' ? 'No starred articles.' : S.tab === 'hidden' ? 'No hidden articles.' : 'No articles.' }));
   if (S.next) { const m = el('button', { id: 'moreBtn', textContent: 'Load more' }); m.onclick = () => loadList(false); ul.append(el('li', {}, m)); }
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tab === S.tab)));
 }
@@ -593,23 +597,30 @@ if (location.hash === '#extension') setTimeout(openExt, 0);
 // ---- Device notifications: this device subscribes to Web Push; the server pushes when feeds (per their setting) have new articles.
 const pushOk = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 const b64bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const showPush = (on) => { $('pushBtn').textContent = 'Notifications: ' + (on ? 'on' : 'off'); $('pushBtn').dataset.on = on ? '1' : ''; };
 async function pushState() {
   const reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription();
-  $('pushBtn').textContent = 'Notifications: ' + (sub && Notification.permission === 'granted' ? 'on' : 'off'); $('pushBtn').dataset.on = sub ? '1' : '';
+  showPush(!!sub && Notification.permission === 'granted');
   return { reg, sub };
 }
+// The button flips at once; the server and the browser catch up behind it. If that fails, it goes back to the real state and says why.
+let pushBusy = false;
 $('pushBtn').onclick = async () => {
+  if (pushBusy) return;
+  pushBusy = true;
+  const turnOn = !$('pushBtn').dataset.on;
   try {
-    const { reg, sub } = await pushState();
-    if (sub) { await api('/api/push/subscribe', { method: 'DELETE', body: { endpoint: sub.endpoint } }); await sub.unsubscribe(); }
+    if (turnOn && Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') { say('Notifications are blocked for this site in the browser settings.'); return; }
+    showPush(turnOn); say('');
+    const reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription();
+    if (!turnOn) { if (sub) { await api('/api/push/subscribe', { method: 'DELETE', body: { endpoint: sub.endpoint } }); await sub.unsubscribe(); } }
     else {
-      if (await Notification.requestPermission() !== 'granted') { say('Notifications are blocked for this site in the browser settings.'); return pushState(); }
       const { key } = await api('/api/push/key');
-      const s = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64bytes(key) });
+      const s = sub || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64bytes(key) });
       await api('/api/push/subscribe', { method: 'POST', body: { endpoint: s.endpoint } });
     }
-    await pushState();
-  } catch (e) { fail(e); }
+  } catch (e) { fail(e instanceof ApiError ? new ApiError('Could not ' + (turnOn ? 'turn on' : 'turn off') + ' notifications: ' + e.message) : e); }
+  finally { pushBusy = false; pushState().catch(() => {}); }
 };
 if (pushOk) { $('pushBtn').hidden = false; pushState().catch(() => {}); }
 
