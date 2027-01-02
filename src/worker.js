@@ -76,8 +76,33 @@ async function migrate(DB) {
   }
   await DB.prepare('CREATE INDEX IF NOT EXISTS articles_hidden ON articles (hidden_by) WHERE hidden_by IS NOT NULL').run();
 }
-let schemaReady;
-const db = (env) => (schemaReady ||= env.DB.batch(SCHEMA.map((q) => env.DB.prepare(q))).then(() => migrate(env.DB)).catch((e) => { schemaReady = null; throw e; })).then(() => env.DB);
+// Schema version in meta: an up-to-date database costs one query on a fresh start. Raise it when SCHEMA or migrate() change.
+// Older databases (no version, or no meta table yet) run everything once and then get the version. Every step is
+// idempotent, so requests that start at the same time can run it together.
+const SCHEMA_VERSION = '2';
+let schemaReady, firstRequest = true;
+async function prepare(DB) {
+  try {
+    const r = await DB.prepare("SELECT v FROM meta WHERE k = 'schema'").first();
+    if (r && r.v === SCHEMA_VERSION) return;
+  } catch (e) { if (!/no such table/i.test(String((e && e.message) || e))) throw e; }
+  await DB.batch(SCHEMA.map((q) => DB.prepare(q)));
+  await migrate(DB);
+  await DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema', ?)").bind(SCHEMA_VERSION).run();
+}
+const db = (env) => (schemaReady ||= prepare(env.DB).catch((e) => { schemaReady = null; throw e; })).then(() => env.DB);
+// Counts the database calls of one request (run/all/first/raw, and a batch as one) for the request log.
+function counted(DB, c) {
+  const st = (s) => new Proxy(s, { get(t, k) {
+    if (k === '__raw') return t;
+    const v = t[k];
+    if (typeof v !== 'function') return v;
+    if (k === 'bind') return (...a) => st(v.apply(t, a));
+    if (k === 'run' || k === 'all' || k === 'first' || k === 'raw') return (...a) => { c.n++; return v.apply(t, a); };
+    return v.bind(t);
+  } });
+  return { prepare: (q) => st(DB.prepare(q)), batch: (l) => { c.n++; return DB.batch(l.map((x) => x.__raw || x)); }, exec: (q) => { c.n++; return DB.exec(q); } };
+}
 
 // logMessage: what the log gets when the message holds user text (a feed name).
 class HttpError extends Error { constructor(status, message, logMessage) { super(message); this.status = status; this.logMessage = logMessage; } }
@@ -506,8 +531,14 @@ async function scheduled(env) {
   log('info', 'scheduled run', 'scheduled', 200, { event: 'scheduled', notified_feeds: n.feeds, pushed: n.sent, feeds: feeds.length, added: res.reduce((n, r) => n + r.added, 0), failed: res.filter((r) => !r.ok).length, pruned });
 }
 
-async function app(req, env, route) {
+async function app(req, env, route, t) {
   const D = await db(env);
+  const t2 = Date.now();
+  try {
+    return await routes(req, env, route, D, t2);
+  } finally { t.handler = Date.now() - t2; }
+}
+async function routes(req, env, route, D) {
   const url = new URL(req.url);
   let r = null;
   if (route.startsWith('/api/feeds')) r = await feedsApi(req, D, route, env);
@@ -520,17 +551,29 @@ async function app(req, env, route) {
   return r || json({ error: 'not found' }, 404);
 }
 
-async function handle(req, env, route) {
-  // Every /api route needs a valid Cloudflare Access login (see src/access.js).
-  const access = await checkAccess(req, env);
+async function handle(req, env, route, t) {
+  // Every /api route needs a valid Cloudflare Access login (see src/access.js). Preparing the database (schema
+  // only, no user data) starts next to the login check; nothing is read or returned before the login is valid.
+  // It starts only when a login header is present, so anonymous requests cause no database work.
+  const wantsDb = route !== '/api/me' && route !== '/api/log' && req.headers.has('Cf-Access-Jwt-Assertion');
+  const t1 = Date.now();
+  const dbp = wantsDb ? db(env).then(() => { t.db = Date.now() - t1; }) : null;
+  // The preparation is shared between requests, so this request must not end before it settles (a promise can't
+  // settle after the request that made it has ended), also when the login turns out to be bad.
+  const settled = dbp ? dbp.catch(() => {}) : null;
+  let access;
+  try { access = await checkAccess(req, env); } finally { if (settled && !access) await settled; }
+  t.access = Date.now() - t1;
   if (!access.ok) {
+    if (settled) await settled;
     // A missing login is expected (info); a Worker that isn't set up for Access is a real problem (error).
     log(access.status === 503 ? 'error' : 'info', access.reason, route, access.status);
     return new Response(access.status === 503 ? 'Service unavailable' : 'Forbidden', { status: access.status });
   }
   if (route === '/api/me') return json({ email: access.email });
   if (route === '/api/log') return clientLog(req, route);
-  return app(req, env, route);
+  if (dbp) await dbp;
+  return app(req, env, route, t);
 }
 
 export default {
@@ -539,10 +582,11 @@ export default {
     const route = new URL(req.url).pathname;
     if (belowPublicRoute(route, env)) return new Response('Not found', { status: 404 });
     if (!route.startsWith('/api/')) return env.ASSETS.fetch(req);
-    const t0 = Date.now();
+    const t0 = Date.now(), t = {}, c = { n: 0 }, first = firstRequest;
+    firstRequest = false;
     let res;
     try {
-      res = await handle(req, env, route);
+      res = await handle(req, { ...env, DB: counted(env.DB, c) }, route, t);
       if (res.status >= 500 && res.status !== 503) log('error', 'server error response', route, res.status);
     } catch (e) {
       if (e instanceof HttpError) { // expected: a rejected request
@@ -554,7 +598,7 @@ export default {
       }
     }
     // No user text and no email in request logs.
-    log('info', 'request', route, res.status, { event: 'request', method: req.method, path: route, ms: Date.now() - t0 });
+    log('info', 'request', route, res.status, { event: 'request', method: req.method, path: route, ms: Date.now() - t0, first, db_calls: c.n, access_ms: t.access, db_ms: t.db, handler_ms: t.handler });
     return res;
   },
   async scheduled(event, env, ctx) {
