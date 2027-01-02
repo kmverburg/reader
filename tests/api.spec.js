@@ -145,6 +145,7 @@ test('OPML: import with folders, export gives the same back', async ({ api, requ
   expect(await (await request.post('/api/opml', { headers: { ...H, 'Content-Type': 'text/xml' }, data: opml })).json()).toEqual({ added: 0, skipped: 3, folders: 0 });
   const out = await request.get('/api/opml', { headers: H });
   expect(out.headers()['content-disposition']).toContain('reader.opml');
+  expect(await out.text()).toContain('<head><title>Reader</title>');
   const x = await out.text();
   expect(x).toContain('xmlUrl="https://a.example/feed?x=1&amp;y=2"');
   expect(x).toMatch(/<outline text="Tech"[^>]*>\s*<outline[^>]*Alpha[^>]*>\s*<outline[^>]*Beta/);

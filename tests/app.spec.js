@@ -4,6 +4,8 @@ const feedRow = (page, name) => page.locator('#tree button.feed', { hasText: nam
 
 test('start page: signed in, empty state, nothing failing', async ({ page, api }) => {
   await page.goto('/');
+  await expect(page).toHaveTitle('Reader');
+  await expect(page.locator('.navhead strong')).toHaveText('Reader');
   await expect(page.locator('#who')).toHaveText('Signed in as tester@example.com');
   await expect(page.locator('#tree')).toContainText('No feeds yet');
   await expect(page.locator('#items')).toContainText('No unread articles');
@@ -175,7 +177,7 @@ test('hostile article HTML never runs in the page', async ({ page, api, site }) 
 
 test('installable: manifest, icons and service worker; the latest articles stay readable offline', async ({ page, api, site, context, request }) => {
   const m = await (await request.get('/manifest.webmanifest')).json();
-  expect(m).toMatchObject({ display: 'standalone', start_url: '/', name: 'reader' });
+  expect(m).toMatchObject({ display: 'standalone', start_url: '/', name: 'Reader', short_name: 'Reader' });
   for (const i of m.icons) expect((await request.get(i.src)).headers()['content-type']).toContain('image/png');
   expect(m.icons.map((i) => i.sizes)).toEqual(expect.arrayContaining(['192x192', '512x512']));
   site.set('/a', rss('Alpha', [{ id: '1', title: 'Offline post', html: '<p>Readable without a connection</p>' }]));
