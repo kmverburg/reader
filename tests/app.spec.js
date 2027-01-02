@@ -29,7 +29,7 @@ test('adds a feed from a website address; asks which one when there are several'
   await expect(page.locator('#addChoices button')).toHaveText(['Blog', 'All comments']);
   await page.getByRole('button', { name: 'All comments' }).click();
   await expect(page.locator('#title')).toHaveText('Comments');
-  await expect(page.locator('#items li')).toHaveCount(1);
+  await expect(page.locator('#items li.item')).toHaveCount(1);
   await page.getByRole('button', { name: '+ Feed' }).click();
   await page.getByLabel('Feed address or website').fill(site.url('/single'));
   await page.getByRole('button', { name: 'Add', exact: true }).click();
@@ -54,7 +54,7 @@ test('folders: create, move a feed, rename, remove; feed rename and remove', asy
   expect((await api.feeds()).feeds[0]).toMatchObject({ title: 'Alpha renamed', folder_id: (await api.feeds()).folders[0].id });
   await page.locator('#tree button.folder').click();
   await expect(page.locator('#title')).toHaveText('News');
-  await expect(page.locator('#items li')).toHaveCount(1);
+  await expect(page.locator('#items li.item')).toHaveCount(1);
   await page.getByRole('button', { name: 'Folder options' }).click();
   await page.locator('#folderName').fill('World');
   await page.locator('#dFolder').getByRole('button', { name: 'Save' }).click();
@@ -77,28 +77,28 @@ test('reading: list newest first, unread counts, mark read on open, star, origin
   site.set('/b', atom('Beta', [{ id: 'b1', title: 'Beta post', age: 3 }]), { type: 'application/atom+xml' });
   await api.addFeed(site.url('/a')); await api.addFeed(site.url('/b'));
   await page.goto('/');
-  await expect(page.locator('#items li .t')).toHaveText(['New post', 'Beta post', 'Old post']);
+  await expect(page.locator('#items li.item .t')).toHaveText(['New post', 'Beta post', 'Old post']);
   await expect(page.locator('#tree button').first()).toContainText('3');
   await feedRow(page, 'Alpha').click();
-  await expect(page.locator('#items li .t')).toHaveText(['New post', 'Old post']);
-  await page.locator('#items li', { hasText: 'New post' }).click();
+  await expect(page.locator('#items li.item .t')).toHaveText(['New post', 'Old post']);
+  await page.locator('#items li.item', { hasText: 'New post' }).click();
   await expect(page.locator('#doc h1')).toHaveText('New post');
   await expect(page.locator('#orig')).toHaveAttribute('href', 'https://example.com/new');
   await expect(page.locator('#orig')).toHaveAttribute('target', '_blank');
   await expect(feedRow(page, 'Alpha')).toContainText('1'); // marked read by opening
-  await expect(page.locator('#items li', { hasText: 'New post' })).toHaveClass(/read/);
+  await expect(page.locator('#items li.item', { hasText: 'New post' })).toHaveClass(/read/);
   expect((await api.articles('filter=unread')).map((a) => a.title)).not.toContain('New post');
   await page.locator('#star').click();
   await expect(page.locator('#star')).toHaveText('★ Starred');
   await page.getByRole('button', { name: 'Mark unread' }).click();
   await expect(feedRow(page, 'Alpha')).toContainText('2');
   await page.getByRole('button', { name: 'Starred', exact: true }).click();
-  await expect(page.locator('#items li .t')).toHaveText(['★ New post']);
+  await expect(page.locator('#items li.item .t')).toHaveText(['★ New post']);
   await page.getByRole('button', { name: 'All', exact: true }).click();
-  await page.locator('#items li', { hasText: 'Old post' }).click();
+  await page.locator('#items li.item', { hasText: 'Old post' }).click();
   await expect(page.locator('#content img')).toHaveAttribute('src', 'https://example.com/p.png');
   await page.getByLabel('Search').fill('zebra');
-  await expect(page.locator('#items li .t')).toHaveText(['Old post']);
+  await expect(page.locator('#items li.item .t')).toHaveText(['Old post']);
   await page.getByLabel('Search').fill('nothing like this');
   await expect(page.locator('#items')).toContainText('Nothing found');
   await page.getByLabel('Search').fill('');
@@ -116,9 +116,9 @@ test('refresh button fetches new articles; a failing feed shows a mark with the 
   site.set('/a', rss('Alpha', [{ id: '1', title: 'One' }, { id: '2', title: 'Two', age: -0.001 }]));
   site.set('/b', 'down', { status: 503 });
   await page.goto('/');
-  await expect(page.locator('#items li')).toHaveCount(2);
+  await expect(page.locator('#items li.item')).toHaveCount(2);
   await page.getByRole('button', { name: 'Refresh' }).click();
-  await expect(page.locator('#items li')).toHaveCount(3);
+  await expect(page.locator('#items li.item')).toHaveCount(3);
   await expect(page.locator('#err')).toContainText('1 feed could not be fetched');
   const mark = feedRow(page, 'Beta').locator('.bad');
   await expect(mark).toHaveAttribute('title', /HTTP 503/);
@@ -138,7 +138,7 @@ test('imports an OPML file with folders and exports it again', async ({ page, ap
   await page.getByRole('button', { name: 'Close' }).click();
   await expect(page.locator('#tree button.folder')).toContainText('Tech');
   await expect(feedRow(page, 'Alpha feed')).toBeVisible();
-  await expect(page.locator('#items li')).toHaveCount(2); // fetched right away
+  await expect(page.locator('#items li.item')).toHaveCount(2); // fetched right away
   await page.getByRole('button', { name: 'Import / export' }).click();
   // The export link downloads the OPML (its content is checked in the API tests).
   await expect(page.getByRole('link', { name: /Export/ })).toHaveAttribute('href', '/api/opml');
@@ -152,7 +152,7 @@ test('hostile article HTML never runs in the page', async ({ page, api, site }) 
   const violations = [];
   await page.addInitScript(() => { document.addEventListener('securitypolicyviolation', (e) => (window.__violations = (window.__violations || []).concat(e.violatedDirective))); });
   await page.goto('/');
-  await page.locator('#items li').click();
+  await page.locator('#items li.item').click();
   await expect(page.locator('#content')).toContainText('Hi');
   await page.locator('#content a').click({ trial: true }).catch(() => {});
   await page.locator('#content p').click();
@@ -181,15 +181,15 @@ test('installable: manifest, icons and service worker; the latest articles stay 
   site.set('/a', rss('Alpha', [{ id: '1', title: 'Offline post', html: '<p>Readable without a connection</p>' }]));
   await api.addFeed(site.url('/a'));
   await page.goto('/');
-  await expect(page.locator('#items li')).toHaveCount(1);
+  await expect(page.locator('#items li.item')).toHaveCount(1);
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.reload(); // now controlled by the service worker
-  await expect(page.locator('#items li')).toHaveCount(1);
+  await expect(page.locator('#items li.item')).toHaveCount(1);
   await page.waitForTimeout(800); // the first articles are fetched ahead
   await context.setOffline(true);
   await page.reload();
-  await expect(page.locator('#items li .t')).toHaveText(['Offline post']);
-  await page.locator('#items li').click();
+  await expect(page.locator('#items li.item .t')).toHaveText(['Offline post']);
+  await page.locator('#items li.item').click();
   await expect(page.locator('#content')).toContainText('Readable without a connection');
   await context.setOffline(false);
 });
@@ -204,7 +204,7 @@ test('phone layout: list, reader full screen with back; wide layout shows both',
   await expect(page.locator('#nav')).toBeInViewport();
   await feedRow(page, 'Alpha').click();
   await expect(page.locator('#nav')).not.toBeInViewport();
-  await page.locator('#items li').click();
+  await page.locator('#items li.item').click();
   await expect(page.locator('#reader')).toBeInViewport();
   await expect(page.locator('#doc h1')).toHaveText('Phone post');
   await page.getByRole('button', { name: 'Back' }).click();
@@ -226,8 +226,8 @@ test('filter rules: from an article, preview, hidden tab, turn off', async ({ pa
   site.set('/r.xml', rss('Rules', [{ id: '1', title: 'Sponsored: buy now' }, { id: '2', title: 'Real news' }]));
   await api.addFeed(site.url('/r.xml'));
   await page.goto('/');
-  await expect(page.locator('#items li')).toHaveCount(2);
-  await page.locator('#items li', { hasText: 'Sponsored' }).click();
+  await expect(page.locator('#items li.item')).toHaveCount(2);
+  await page.locator('#items li.item', { hasText: 'Sponsored' }).click();
   await page.getByRole('button', { name: 'Filter articles like this' }).click();
   await expect(page.locator('#ruleWords')).toHaveValue('Sponsored: buy now');
   await expect(page.locator('#ruleScope')).toHaveValue(/^feed:/);
@@ -238,7 +238,7 @@ test('filter rules: from an article, preview, hidden tab, turn off', async ({ pa
   await expect(page.locator('#dRules')).toContainText('star wins over hide');
   await expect(page.locator('#ruleList')).toContainText('Hide in feed Rules if title contains "sponsored"');
   await page.locator('#dRules [data-close]').click();
-  await expect(page.locator('#items li')).toHaveCount(1);
+  await expect(page.locator('#items li.item')).toHaveCount(1);
   await expect(page.locator('#items')).toContainText('Real news');
   await page.locator('.tabs button[data-tab="hidden"]').click();
   await expect(page.locator('#items')).toContainText('Hidden by: Hide in feed Rules if title contains "sponsored"');
@@ -247,7 +247,7 @@ test('filter rules: from an article, preview, hidden tab, turn off', async ({ pa
   await page.locator('#dRules [data-close]').click();
   await expect(page.locator('#items')).toContainText('No hidden articles');
   await page.locator('.tabs button[data-tab="all"]').click();
-  await expect(page.locator('#items li')).toHaveCount(2);
+  await expect(page.locator('#items li.item')).toHaveCount(2);
   await expect(page.locator('#err')).toHaveText('');
 });
 
@@ -279,9 +279,9 @@ test('swipe an article: right toggles read, left stars', async ({ page, api, sit
   site.set('/f.xml', rss('F', [{ id: '1', title: 'Swipe me' }]));
   await api.addFeed(site.url('/f.xml'));
   await page.goto('/');
-  await expect(page.locator('#items li')).toHaveCount(1);
+  await expect(page.locator('#items li.item')).toHaveCount(1);
   const swipe = (dx) => page.evaluate((dx) => {
-    const b = document.querySelector('#items li button'), mk = (type, x) => new TouchEvent(type, { bubbles: true, cancelable: true,
+    const b = document.querySelector('#items li.item button'), mk = (type, x) => new TouchEvent(type, { bubbles: true, cancelable: true,
       touches: type === 'touchend' ? [] : [new Touch({ identifier: 1, target: b, clientX: x, clientY: 50 })] });
     b.dispatchEvent(mk('touchstart', 200)); b.dispatchEvent(mk('touchmove', 200 + dx / 2)); b.dispatchEvent(mk('touchmove', 200 + dx)); b.dispatchEvent(mk('touchend', 200 + dx));
     b.click();
@@ -290,7 +290,7 @@ test('swipe an article: right toggles read, left stars', async ({ page, api, sit
   await expect(page.locator('#items .star')).toHaveCount(1);
   await expect(page.locator('#doc h1')).toHaveCount(0);
   await swipe(120);
-  await expect(page.locator('#items li.read')).toHaveCount(1);
+  await expect(page.locator('#items li.item.read')).toHaveCount(1);
   expect((await api.articles('filter=all'))[0]).toMatchObject({ read: 1, starred: 1 });
 });
 
@@ -352,9 +352,9 @@ test('phone width: nothing scrolls sideways; filters are a full screen with a ba
   await page.setViewportSize({ width: 360, height: 700 });
   const noSide = async (what) => expect(await page.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth, ...[...document.querySelectorAll('#reader, #list, #items')].map((e) => e.scrollWidth)) <= innerWidth), what).toBe(true);
   await page.goto('/');
-  await expect(page.locator('#items li')).toHaveCount(2);
+  await expect(page.locator('#items li.item')).toHaveCount(2);
   await noSide('feed list');
-  await page.locator('#items li', { hasText: 'Sponsored' }).click();
+  await page.locator('#items li.item', { hasText: 'Sponsored' }).click();
   await expect(page.locator('#doc h1')).toBeVisible();
   await noSide('article');
   await page.getByRole('button', { name: 'Filter articles like this' }).click();
@@ -368,7 +368,7 @@ test('phone width: nothing scrolls sideways; filters are a full screen with a ba
   await page.locator('#dRules .back').click();
   await expect(page.locator('#dRules')).not.toBeVisible();
   await page.locator('#back').click();
-  await expect(page.locator('#items li')).toHaveCount(1);
+  await expect(page.locator('#items li.item')).toHaveCount(1);
   await noSide('list after filters');
   await page.locator('#menu').click(); await noSide('menu');
 });
@@ -386,16 +386,16 @@ test.describe('article buttons while an article loads', () => {
     site.set('/l.xml', rss('Slow', [{ id: '1', title: 'First post' }, { id: '2', title: 'Second post' }]));
     await api.addFeed(site.url('/l.xml'));
     await page.goto('/');
-    await expect(page.locator('#items li')).toHaveCount(2);
+    await expect(page.locator('#items li.item')).toHaveCount(2);
     for (const b of btns(page)) await expect(b).toBeDisabled();
     await delay(page, () => 1000);
-    await page.locator('#items li', { hasText: 'First post' }).click();
+    await page.locator('#items li.item', { hasText: 'First post' }).click();
     for (const b of btns(page)) await expect(b).toBeDisabled();
     await expect(page.locator('#doc')).toContainText('Loading');
     await expect(page.locator('#doc h1')).toHaveText('First post');
     for (const b of btns(page)) await expect(b).toBeEnabled();
     // second article: buttons lock again and never act on the first
-    await page.locator('#items li', { hasText: 'Second post' }).click();
+    await page.locator('#items li.item', { hasText: 'Second post' }).click();
     for (const b of btns(page)) await expect(b).toBeDisabled();
     await expect(page.locator('#doc h1')).toHaveText('Second post');
     await page.locator('#filterLike').click();
@@ -406,11 +406,11 @@ test.describe('article buttons while an article loads', () => {
     site.set('/q.xml', rss('Quick', [{ id: '1', title: 'Alpha post' }, { id: '2', title: 'Beta post' }]));
     await api.addFeed(site.url('/q.xml'));
     await page.goto('/');
-    await expect(page.locator('#items li')).toHaveCount(2);
+    await expect(page.locator('#items li.item')).toHaveCount(2);
     const alpha = (await api.articles()).find((a) => a.title === 'Alpha post').id;
     await delay(page, () => 1500, (id) => id === String(alpha));
-    await page.locator('#items li', { hasText: 'Alpha post' }).click();
-    await page.locator('#items li', { hasText: 'Beta post' }).click();
+    await page.locator('#items li.item', { hasText: 'Alpha post' }).click();
+    await page.locator('#items li.item', { hasText: 'Beta post' }).click();
     await expect(page.locator('#doc h1')).toHaveText('Beta post');
     await page.waitForTimeout(2000);
     await expect(page.locator('#doc h1')).toHaveText('Beta post');
@@ -422,12 +422,12 @@ test.describe('article buttons while an article loads', () => {
     site.set('/f.xml', rss('Fail', [{ id: '1', title: 'Good post' }, { id: '2', title: 'Bad post' }]));
     await api.addFeed(site.url('/f.xml'));
     await page.goto('/');
-    await expect(page.locator('#items li')).toHaveCount(2);
-    await page.locator('#items li', { hasText: 'Good post' }).click();
+    await expect(page.locator('#items li.item')).toHaveCount(2);
+    await page.locator('#items li.item', { hasText: 'Good post' }).click();
     await expect(page.locator('#filterLike')).toBeEnabled();
     const bad = (await api.articles()).find((a) => a.title === 'Bad post').id;
     await page.route(new RegExp('/api/articles/' + bad + '$'), (r) => r.fulfill({ status: 500, body: '{"error":"boom"}', contentType: 'application/json' }));
-    await page.locator('#items li', { hasText: 'Bad post' }).click();
+    await page.locator('#items li.item', { hasText: 'Bad post' }).click();
     await expect(page.locator('#doc')).toContainText('Could not load');
     await expect(page.locator('#err')).not.toHaveText('');
     for (const b of btns(page)) await expect(b).toBeDisabled();
@@ -440,20 +440,20 @@ for (const [name, size] of [['desktop', { width: 1280, height: 800 }], ['phone',
     await api.addFeed(site.url('/f.xml'));
     await page.setViewportSize(size);
     await page.goto('/');
-    await expect(page.locator('#items li')).toHaveCount(5);
-    const row = (i) => page.locator('#items li').nth(i);
+    await expect(page.locator('#items li.item')).toHaveCount(5);
+    const row = (i) => page.locator('#items li.item').nth(i);
     for (const i of [0, 1, 2]) {
       const box = await row(i).locator('.chk').boundingBox();
       expect(box.width).toBeGreaterThanOrEqual(44); expect(box.height).toBeGreaterThanOrEqual(44);
       await row(i).getByRole('button', { name: 'Mark as read' }).click();
     }
-    await expect(page.locator('#items li.read')).toHaveCount(3);
-    await expect(page.locator('#items li')).toHaveCount(5);
+    await expect(page.locator('#items li.item.read')).toHaveCount(3);
+    await expect(page.locator('#items li.item')).toHaveCount(5);
     await expect(page.locator('#doc h1')).toHaveCount(0);
     await expect.poll(async () => (await api.articles('filter=unread')).length).toBe(2);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await row(1).getByRole('button', { name: 'Mark as unread' }).click();
-    await expect(page.locator('#items li.read')).toHaveCount(2);
+    await expect(page.locator('#items li.item.read')).toHaveCount(2);
     await expect.poll(async () => (await api.articles('filter=unread')).length).toBe(3);
     await page.route('**/api/articles/*', (r) => r.request().method() === 'PATCH' ? r.fulfill({ status: 500, body: '{"error":"nope"}', contentType: 'application/json' }) : r.continue());
     await row(4).getByRole('button', { name: 'Mark as read' }).click();
@@ -476,7 +476,7 @@ test('feed dialog: notifications default to instant and the choice is saved', as
   expect((await api.feeds()).feeds[0].notify).toBe('weekly');
   await page.getByRole('button', { name: 'Feed options' }).click();
   await expect(page.locator('#feedNotify')).toHaveValue('weekly');
-  await expect(page.locator('#items li')).toHaveCount(1); // posts show whatever the setting is
+  await expect(page.locator('#items li.item')).toHaveCount(1); // posts show whatever the setting is
 });
 
 test('switching sections shows the list at once, even when the server is slow', async ({ page, api, site }) => {
@@ -486,13 +486,13 @@ test('switching sections shows the list at once, even when the server is slow', 
   const [a] = (await api.articles('filter=all')).filter((x) => x.title === 'Read one');
   await api.patch('/api/articles/' + a.id, { read: true });
   await page.goto('/');
-  await expect(page.locator('#items li')).toHaveCount(1);
+  await expect(page.locator('#items li.item')).toHaveCount(1);
   await page.getByRole('button', { name: 'All', exact: true }).click();
-  await expect(page.locator('#items li')).toHaveCount(2);
+  await expect(page.locator('#items li.item')).toHaveCount(2);
   await page.route('**/api/articles?*', async (r) => { await new Promise((ok) => setTimeout(ok, 1500)); r.continue(); });
   const t = Date.now();
   await page.getByRole('button', { name: 'Unread', exact: true }).click(); // fetched before: shown at once
-  await expect(page.locator('#items li')).toHaveCount(1, { timeout: 500 });
+  await expect(page.locator('#items li.item')).toHaveCount(1, { timeout: 500 });
   await page.getByRole('button', { name: 'Starred', exact: true }).click(); // not fetched before: says Loading
   await expect(page.locator('#items')).toContainText('Loading', { timeout: 500 });
   expect(Date.now() - t).toBeLessThan(1400);
@@ -524,4 +524,39 @@ test('notifications button flips at once and goes back with a message when savin
   await expect(b).toHaveText('Notifications: off', { timeout: 500 });
   await expect(page.locator('#err')).toContainText('Could not turn off notifications', { timeout: 5000 });
   await expect(b).toHaveText('Notifications: on');
+});
+
+test('notifications button click while the service worker is still starting stays on', async ({ page }) => {
+  await page.addInitScript(() => {
+    let sub = null;
+    Object.defineProperty(Notification, 'permission', { get: () => 'granted' });
+    PushManager.prototype.getSubscription = async () => sub;
+    PushManager.prototype.subscribe = async () => (sub = { endpoint: 'https://push.example.com/x', unsubscribe: async () => { sub = null; } });
+    const real = navigator.serviceWorker.ready;
+    Object.defineProperty(navigator.serviceWorker, 'ready', { get: () => real.then(async (r) => { await new Promise((ok) => setTimeout(ok, 800)); return r; }) });
+  });
+  await page.route('**/api/push/subscribe', (r) => r.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' }));
+  await page.goto('/');
+  const b = page.locator('#pushBtn');
+  await expect(b).toBeVisible();
+  await b.click();
+  await expect(b).toHaveText('Notifications: on', { timeout: 500 });
+  const seen = await page.evaluate(() => new Promise((done) => {
+    const out = [], t0 = Date.now(), tick = () => { out.push($('pushBtn').textContent); Date.now() - t0 < 2500 ? setTimeout(tick, 50) : done(out); };
+    function $(id) { return document.getElementById(id); }
+    tick();
+  }));
+  expect(seen.filter((t) => t !== 'Notifications: on')).toEqual([]);
+});
+
+test('opening the app with a slow article list shows Loading, not an article, then the articles', async ({ page, api, site }) => {
+  site.set('/slow', rss('Slow', [{ id: '1', title: 'Slow post' }]));
+  await api.addFeed(site.url('/slow'));
+  await page.request.post('/api/refresh', { headers: H, data: {} });
+  await page.route('**/api/articles?*', async (r) => { await new Promise((ok) => setTimeout(ok, 1200)); r.continue(); });
+  await page.goto('/');
+  await expect(page.locator('#items')).toContainText('Loading');
+  await expect(page.locator('#items li.item')).toHaveCount(0);
+  await expect(page.locator('#items li.item')).toHaveCount(1);
+  await expect(page.locator('#items li.item button').first()).toBeVisible();
 });

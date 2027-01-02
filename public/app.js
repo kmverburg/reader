@@ -182,7 +182,7 @@ function renderList() {
     if (a.hidden_by) b.insertBefore(el('div', { className: 'why', textContent: 'Hidden by: ' + (ruleById(a.hidden_by) ? ruleText(ruleById(a.hidden_by)) : 'a rule that was removed') }), b.lastChild);
     b.onclick = () => { if (!swiped) open(a.id); };
     const c = el('button', { type: 'button', className: 'chk', textContent: '✓' }); c.onclick = () => toggleRead(a.id);
-    ul.append(el('li', { className: (a.read ? 'read' : '') + (S.cur && S.cur.id === a.id ? ' sel' : ''), id: 'a' + a.id }, b, c));
+    ul.append(el('li', { className: 'item' + (a.read ? ' read' : '') + (S.cur && S.cur.id === a.id ? ' sel' : ''), id: 'a' + a.id }, b, c));
     markRow(a, c);
   }
   if (!S.articles.length) ul.append(el('li', { className: 'empty', textContent: S.loading ? 'Loading…' : S.q ? 'Nothing found.' : S.tab === 'unread' ? 'No unread articles.' : S.tab === 'starred' ? 'No starred articles.' : S.tab === 'hidden' ? 'No hidden articles.' : 'No articles.' }));
@@ -598,9 +598,11 @@ if (location.hash === '#extension') setTimeout(openExt, 0);
 const pushOk = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 const b64bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 const showPush = (on) => { $('pushBtn').textContent = 'Notifications: ' + (on ? 'on' : 'off'); $('pushBtn').dataset.on = on ? '1' : ''; };
+// A check that started before a click never overwrites that click: a click bumps pushGen, and a stale check is dropped.
+let pushGen = 0;
 async function pushState() {
-  const reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription();
-  showPush(!!sub && Notification.permission === 'granted');
+  const gen = pushGen, reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription();
+  if (gen === pushGen) showPush(!!sub && Notification.permission === 'granted');
   return { reg, sub };
 }
 // The button flips at once; the server and the browser catch up behind it. If that fails, it goes back to the real state and says why.
@@ -611,7 +613,7 @@ $('pushBtn').onclick = async () => {
   const turnOn = !$('pushBtn').dataset.on;
   try {
     if (turnOn && Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') { say('Notifications are blocked for this site in the browser settings.'); return; }
-    showPush(turnOn); say('');
+    pushGen++; showPush(turnOn); say('');
     const reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription();
     if (!turnOn) { if (sub) { await api('/api/push/subscribe', { method: 'DELETE', body: { endpoint: sub.endpoint } }); await sub.unsubscribe(); } }
     else {
@@ -620,7 +622,7 @@ $('pushBtn').onclick = async () => {
       await api('/api/push/subscribe', { method: 'POST', body: { endpoint: s.endpoint } });
     }
   } catch (e) { fail(e instanceof ApiError ? new ApiError('Could not ' + (turnOn ? 'turn on' : 'turn off') + ' notifications: ' + e.message) : e); }
-  finally { pushBusy = false; pushState().catch(() => {}); }
+  finally { pushBusy = false; pushGen++; pushState().catch(() => {}); }
 };
 if (pushOk) { $('pushBtn').hidden = false; pushState().catch(() => {}); }
 
