@@ -631,7 +631,11 @@ async function init() {
   try {
     const me = await api('/api/me');
     $('who').textContent = me.email ? 'Signed in as ' + me.email : '';
-    await loadFeeds(); await loadList(true); await loadRules();
+    // Feeds, articles and rules are asked for at the same time; the first failure still shows its message.
+    // (allSettled: a success must not clear the message of a failure; loadList shows its own errors.)
+    const rs = await Promise.allSettled([loadFeeds(), loadList(true), loadRules()]);
+    const bad = rs.find((r) => r.status === 'rejected');
+    if (bad) fail(bad.reason);
   } catch (e) { fail(e); }
   takeShare();
 }

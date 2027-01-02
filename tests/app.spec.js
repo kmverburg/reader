@@ -582,3 +582,30 @@ test('opening the app with a slow article list shows Loading, not an article, th
   await expect(page.locator('#items li.item')).toHaveCount(1);
   await expect(page.locator('#items li.item button').first()).toBeVisible();
 });
+
+test('opening the app asks for the feeds, the articles and the rules at the same time', async ({ page, api, site }) => {
+  site.set('/par', rss('Par', [{ id: '1', title: 'Par post' }]));
+  await api.addFeed(site.url('/par'));
+  await page.request.post('/api/refresh', { headers: H, data: {} });
+  // In the page (page.route does not see requests that go through the service worker): each of the three calls
+  // waits until all three have been made. Asked one after the other, the second would never be made and the page hangs.
+  await page.addInitScript(() => {
+    const real = window.fetch, seen = new Set(), want = ['/api/feeds', '/api/articles', '/api/rules'];
+    let release; const gate = new Promise((ok) => { release = ok; });
+    window.__seen = seen;
+    window.fetch = async function (input, init) {
+      const u = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, location.href);
+      if (want.includes(u.pathname)) { seen.add(u.pathname); if (want.every((p) => seen.has(p))) release(); await gate; }
+      return real.call(this, input, init);
+    };
+  });
+  await page.goto('/');
+  await expect(page.locator('#items li.item')).toHaveCount(1);
+  expect(await page.evaluate(() => window.__seen.size)).toBe(3);
+});
+
+test('when one of the opening requests fails, the page still shows a message', async ({ page }) => {
+  await page.route('**/api/rules', (r) => r.fulfill({ status: 500, body: '{"error":"server error"}', contentType: 'application/json' }));
+  await page.goto('/');
+  await expect(page.locator('#err')).not.toBeEmpty();
+});
