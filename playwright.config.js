@@ -17,7 +17,11 @@ module.exports = defineConfig({
     baseURL: `http://localhost:${PORT}`,
     extraHTTPHeaders: { 'Cf-Access-Jwt-Assertion': token() },
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    // The app tests again with a slow server (+600 ms on every API request): a test that depends on speed fails here.
+    { name: 'slow', testMatch: 'app.spec.js', use: { ...devices['Desktop Chrome'], apiDelay: 600 } },
+  ],
   webServer: {
     command: `npx wrangler dev --test-scheduled --port ${PORT} --persist-to "${persist}" ${vars} > "${process.env.APP_TEST_LOG}" 2>&1`,
     url: `http://localhost:${PORT}`,

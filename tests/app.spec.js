@@ -158,7 +158,8 @@ test('hostile article HTML never runs in the page', async ({ page, api, site }) 
   await expect(page.locator('#content')).toContainText('Hi');
   await page.locator('#content a').click({ trial: true }).catch(() => {});
   await page.locator('#content p').click();
-  await page.waitForTimeout(300);
+  // Nothing to wait for when something must not happen: let the page run a few frames and timers after the click.
+  await page.evaluate(() => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(ok, 0)))));
   expect(await page.evaluate(() => window.__pwn)).toBeUndefined();
   expect(await page.locator('#content').evaluate((n) => n.querySelectorAll('script,iframe,svg,[onclick],[onerror]').length)).toBe(0);
   // The client cleans again, whatever the server sent.
@@ -187,7 +188,8 @@ test('installable: manifest, icons and service worker; the latest articles stay 
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.reload(); // now controlled by the service worker
   await expect(page.locator('#items li.item')).toHaveCount(1);
-  await page.waitForTimeout(800); // the first articles are fetched ahead
+  // the first articles are fetched ahead: wait until the service worker has kept that article
+  await expect.poll(() => page.evaluate(async () => (await (await caches.open('reader-data-v1')).keys()).some((r) => /\/api\/articles\/\d+$/.test(r.url)))).toBe(true);
   await context.setOffline(true);
   await page.reload();
   await expect(page.locator('#items li.item .t')).toHaveText(['Offline post']);
@@ -218,8 +220,9 @@ test('phone layout: list, reader full screen with back; wide layout shows both',
 
 test('reports a browser error to the logs without user data', async ({ page, api }) => {
   await page.goto('/');
-  await page.evaluate(() => setTimeout(() => { throw new Error('boom from the test'); }));
-  const hit = await waitLog((l) => l.source === 'client' && l.message === 'boom from the test');
+  const msg = 'boom from the test ' + Date.now() + Math.random(); // the log file keeps lines of earlier runs
+  await page.evaluate((m) => setTimeout(() => { throw new Error(m); }), msg);
+  const hit = await waitLog((l) => l.source === 'client' && l.message === msg);
   expect(hit.length).toBe(1);
   expect(hit[0].level).toBe('error');
 });
@@ -410,11 +413,15 @@ test.describe('article buttons while an article loads', () => {
     await page.goto('/');
     await expect(page.locator('#items li.item')).toHaveCount(2);
     const alpha = (await api.articles()).find((a) => a.title === 'Alpha post').id;
-    await delay(page, () => 1500, (id) => id === String(alpha));
+    let release;
+    const gate = new Promise((ok) => { release = ok; });
+    await page.route(new RegExp('/api/articles/' + alpha + '$'), async (route) => { await gate; await route.continue(); });
     await page.locator('#items li.item', { hasText: 'Alpha post' }).click();
     await page.locator('#items li.item', { hasText: 'Beta post' }).click();
     await expect(page.locator('#doc h1')).toHaveText('Beta post');
-    await page.waitForTimeout(2000);
+    const late = page.waitForResponse((r) => r.url().endsWith('/api/articles/' + alpha));
+    release(); // the first article answers now, after the second one is shown
+    await late;
     await expect(page.locator('#doc h1')).toHaveText('Beta post');
     await page.locator('#filterLike').click();
     await expect(page.locator('#ruleWords')).toHaveValue('Beta post');
@@ -491,13 +498,15 @@ test('switching sections shows the list at once, even when the server is slow', 
   await expect(page.locator('#items li.item')).toHaveCount(1);
   await page.getByRole('button', { name: 'All', exact: true }).click();
   await expect(page.locator('#items li.item')).toHaveCount(2);
-  await page.route('**/api/articles?*', async (r) => { await new Promise((ok) => setTimeout(ok, 1500)); r.continue(); });
-  const t = Date.now();
+  // From here the server's answers are held back until the checks are done.
+  let release;
+  const gate = new Promise((ok) => { release = ok; });
+  await page.route('**/api/articles?*', async (r) => { await gate; r.continue(); });
   await page.getByRole('button', { name: 'Unread', exact: true }).click(); // fetched before: shown at once
-  await expect(page.locator('#items li.item')).toHaveCount(1, { timeout: 500 });
+  await expect(page.locator('#items li.item')).toHaveCount(1);
   await page.getByRole('button', { name: 'Starred', exact: true }).click(); // not fetched before: says Loading
-  await expect(page.locator('#items')).toContainText('Loading', { timeout: 500 });
-  expect(Date.now() - t).toBeLessThan(1400);
+  await expect(page.locator('#items')).toContainText('Loading');
+  release();
   await expect(page.locator('#items')).toContainText('No starred articles');
 });
 
@@ -508,9 +517,12 @@ test('notifications button flips at once and goes back with a message when savin
     PushManager.prototype.getSubscription = async () => sub;
     PushManager.prototype.subscribe = async () => (sub = { endpoint: 'https://push.example.com/x', unsubscribe: async () => { sub = null; } });
   });
-  let fail = false;
+  // The server's answer is held back until the check is done, so the button can only have flipped by itself.
+  let fail = false, release;
+  const hold = () => new Promise((ok) => { release = ok; });
+  let gate = hold();
   await page.route('**/api/push/subscribe', async (r) => {
-    await new Promise((ok) => setTimeout(ok, 1500));
+    await gate;
     if (fail) r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"server error"}' }); else r.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
   });
   await page.route('**/api/push/key', (r) => r.continue());
@@ -518,13 +530,15 @@ test('notifications button flips at once and goes back with a message when savin
   const b = page.locator('#pushBtn');
   await expect(b).toHaveText('Notifications: off');
   await b.click();
-  await expect(b).toHaveText('Notifications: on', { timeout: 500 });
+  await expect(b).toHaveText('Notifications: on'); // the server has not answered yet
+  release();
+  await page.waitForFunction(() => !pushBusy);
   await expect(b).toHaveText('Notifications: on');
-  await page.waitForTimeout(1700);
-  fail = true;
+  fail = true; gate = hold();
   await b.click();
-  await expect(b).toHaveText('Notifications: off', { timeout: 500 });
-  await expect(page.locator('#err')).toContainText('Could not turn off notifications', { timeout: 5000 });
+  await expect(b).toHaveText('Notifications: off'); // flipped before the failing answer
+  release();
+  await expect(page.locator('#err')).toContainText('Could not turn off notifications');
   await expect(b).toHaveText('Notifications: on');
 });
 
@@ -534,31 +548,37 @@ test('notifications button click while the service worker is still starting stay
     Object.defineProperty(Notification, 'permission', { get: () => 'granted' });
     PushManager.prototype.getSubscription = async () => sub;
     PushManager.prototype.subscribe = async () => (sub = { endpoint: 'https://push.example.com/x', unsubscribe: async () => { sub = null; } });
+    // The service worker counts as "still starting" until the test lets it through.
     const real = navigator.serviceWorker.ready;
-    Object.defineProperty(navigator.serviceWorker, 'ready', { get: () => real.then(async (r) => { await new Promise((ok) => setTimeout(ok, 800)); return r; }) });
+    window.__startSw = () => {};
+    const gate = new Promise((ok) => { window.__startSw = ok; });
+    Object.defineProperty(navigator.serviceWorker, 'ready', { get: () => real.then(async (r) => { await gate; return r; }) });
   });
   await page.route('**/api/push/subscribe', (r) => r.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' }));
   await page.goto('/');
   const b = page.locator('#pushBtn');
   await expect(b).toBeVisible();
+  await page.evaluate(() => { window.__seen = []; new MutationObserver(() => window.__seen.push($('pushBtn').textContent)).observe($('pushBtn'), { subtree: true, childList: true, characterData: true }); });
   await b.click();
-  await expect(b).toHaveText('Notifications: on', { timeout: 500 });
-  const seen = await page.evaluate(() => new Promise((done) => {
-    const out = [], t0 = Date.now(), tick = () => { out.push($('pushBtn').textContent); Date.now() - t0 < 2500 ? setTimeout(tick, 50) : done(out); };
-    function $(id) { return document.getElementById(id); }
-    tick();
-  }));
+  await expect(b).toHaveText('Notifications: on'); // flipped while the service worker is not ready yet
+  await page.evaluate(() => window.__startSw());
+  await page.waitForFunction(() => !pushBusy);
+  const seen = await page.evaluate(() => window.__seen);
   expect(seen.filter((t) => t !== 'Notifications: on')).toEqual([]);
+  await expect(b).toHaveText('Notifications: on');
 });
 
 test('opening the app with a slow article list shows Loading, not an article, then the articles', async ({ page, api, site }) => {
   site.set('/slow', rss('Slow', [{ id: '1', title: 'Slow post' }]));
   await api.addFeed(site.url('/slow'));
   await page.request.post('/api/refresh', { headers: H, data: {} });
-  await page.route('**/api/articles?*', async (r) => { await new Promise((ok) => setTimeout(ok, 1200)); r.continue(); });
+  let release;
+  const gate = new Promise((ok) => { release = ok; });
+  await page.route('**/api/articles?*', async (r) => { await gate; r.continue(); });
   await page.goto('/');
   await expect(page.locator('#items')).toContainText('Loading');
   await expect(page.locator('#items li.item')).toHaveCount(0);
+  release();
   await expect(page.locator('#items li.item')).toHaveCount(1);
   await expect(page.locator('#items li.item button').first()).toBeVisible();
 });

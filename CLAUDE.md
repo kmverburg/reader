@@ -15,6 +15,12 @@ A personal RSS reader without a paywall, for phone and desktop. Live at https://
 - Build: none. Deploy happens automatically on push to `main` (`.github/workflows/deploy.yml`, job `deploy` after the `check` job).
 - Run locally: `npm run dev`, then open http://localhost:8787. It uses a local KV store (in `.wrangler/`, gitignored), needs no Cloudflare login and prints a login token (also saved in `.wrangler/dev-token`).
 
+## Rules for new tests
+`npm test` runs `tests/app.spec.js` twice: normally (`chromium`) and with a slow server (`slow`, every API request the page makes takes 600 ms longer, see `apiDelay` in `tests/helpers.js`). A test that depends on speed fails in `slow`.
+- Wait for what the test needs: an article row (`#items li.item`), a finished request (`waitForResponse`, `page.waitForFunction(() => !pushBusy)`), a saved value (`expect.poll`). Never `waitForTimeout` or a sleep; if there really is no event to wait for, say why in a comment.
+- "At once" is not measured in milliseconds: hold the server's answer back with a promise in `page.route` (`await gate; route.continue()`), check, then release it. Do not use short `timeout`s on `expect` either.
+- No automatic retries, and never skip or loosen a test to make it pass in `slow`: fix the test or the app.
+
 ## Checking UI changes in a browser
 Locally there is no Cloudflare Access, so every request must send the login token that `npm run dev` printed, or the page shows "Cannot reach the server":
 
