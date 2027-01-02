@@ -493,7 +493,7 @@ $('fFeed').onsubmit = async (ev) => {
   const save = async (u) => {
     await api('/api/feeds/' + f.id, { method: 'PATCH', body: { title: $('feedTitle').value, folder_id: folderVal($('feedFolder')), notify: $('feedNotify').value, ...(u ? { url: u } : {}) } });
     const moved = f.folder_id !== folderVal($('feedFolder')) && S.rules.length;
-    $('dFeed').close(); await loadFeeds(); if (u) await loadList(true); if (moved) await applyRules();
+    await loadFeeds(); $('dFeed').close(); if (u) await loadList(true); if (moved) await applyRules();
   };
   const bad = (e) => { msg.className = 'msg bad'; msg.textContent = e.message; };
   $('feedGo').disabled = true;

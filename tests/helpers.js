@@ -58,7 +58,18 @@ const test = base.extend({
       del: (path) => request.delete(path, { headers: H }),
     });
   },
-  page: async ({ page }, use) => {
+  // Set by the "slow" project in playwright.config.js: every request the page makes to its own API waits this long first.
+  apiDelay: [0, { option: true }],
+  page: async ({ page, apiDelay }, use) => {
+    if (apiDelay) await page.addInitScript((ms) => {
+      // Wrapped in the page because page.route does not see requests that go through the service worker.
+      const real = window.fetch;
+      window.fetch = async function (input, init) {
+        const u = new URL(typeof input === 'string' || input instanceof URL ? input : input.url, location.href);
+        if (u.origin === location.origin && u.pathname.startsWith('/api/')) await new Promise((ok) => setTimeout(ok, ms));
+        return real.call(this, input, init);
+      };
+    }, apiDelay);
     await page.route(/fonts\.(googleapis|gstatic)\.com/, (r) => r.abort());
     await use(page);
   },
