@@ -30,5 +30,5 @@ export function buildOpml(folders, feeds) {
     body.push('    </outline>');
   }
   for (const f of feeds.filter((f) => !f.folder_id || !folders.some((fo) => fo.id === f.folder_id))) body.push(line(f, '    '));
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n  <head><title>reader</title></head>\n  <body>\n${body.join('\n')}\n  </body>\n</opml>\n`;
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n  <head><title>Reader</title></head>\n  <body>\n${body.join('\n')}\n  </body>\n</opml>\n`;
 }

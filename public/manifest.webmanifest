@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "reader",
-  "short_name": "reader",
+  "name": "Reader",
+  "short_name": "Reader",
   "description": "A personal RSS reader without a paywall, for phone and desktop.",
   "start_url": "/",
   "scope": "/",
